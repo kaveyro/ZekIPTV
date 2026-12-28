@@ -219,8 +219,10 @@ class TimeshiftRecorder(
     private fun recordLoop() {
         var attempt = 0
         var needDiscontinuity = false
+        var shortStreams = 0
         while (running) {
             try {
+                val startedAt = System.nanoTime()
                 openStream().use { input ->
                     attempt = 0
                     val segmenter = TsSegmenter()
@@ -232,8 +234,17 @@ class TimeshiftRecorder(
                         addSegment(segment.data, segment.durationMs, disc)
                     }
                 }
-                // Stream vom Server beendet — neu verbinden.
+                // Stream vom Server beendet — neu verbinden. Endet er immer gleich wieder, mit
+                // wachsender Pause: Sonst entstünden pausenlos neue Verbindungen zum Anbieter.
                 needDiscontinuity = true
+                val lastedMs = (System.nanoTime() - startedAt) / 1_000_000
+                shortStreams = if (lastedMs >= STABLE_STREAM_MS) 0 else shortStreams + 1
+                if (!running) break
+                try {
+                    Thread.sleep(reconnectPauseMs(shortStreams))
+                } catch (_: InterruptedException) {
+                    break
+                }
             } catch (e: Exception) {
                 if (!running) break
                 Log.w("Timeshift", "Aufnahme unterbrochen (${Http.redact(url)})", e)
@@ -351,6 +362,13 @@ class TimeshiftRecorder(
             val path = url.substringBefore('?').lowercase()
             return (url.startsWith("http://") || url.startsWith("https://")) && !path.endsWith(".m3u8") && !path.endsWith(".m3u")
         }
+
+        /** Ab dieser Dauer gilt eine Verbindung als stabil. */
+        private const val STABLE_STREAM_MS = 10_000L
+
+        /** Pause vor dem Neuverbinden nach [shortStreams] kurzen Streams in Folge (der erste zählt nicht). */
+        internal fun reconnectPauseMs(shortStreams: Int): Long =
+            ((shortStreams - 1) * 1_000L).coerceIn(0L, 5_000L)
 
         /** Basisverzeichnis; jede Sitzung bekommt ein eigenes Unterverzeichnis. */
         fun baseDir(cacheDir: File) = File(cacheDir, "timeshift")

@@ -10,8 +10,8 @@ class XtreamApiTest {
 
     @Test
     fun `detects xtream account from get_php url`() {
-        val account = detectXtream("http://eu4tv.com/get.php?username=abc&password=xyz&type=adv_m3u_icon&output=ts")
-        assertEquals("http://eu4tv.com", account?.baseUrl)
+        val account = detectXtream("http://provider.example/get.php?username=abc&password=xyz&type=adv_m3u_icon&output=ts")
+        assertEquals("http://provider.example", account?.baseUrl)
         assertEquals("abc", account?.username)
         assertEquals("xyz", account?.password)
     }
