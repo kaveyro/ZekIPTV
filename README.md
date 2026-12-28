@@ -139,6 +139,8 @@ It bundles the [Jellyfin Media3 FFmpeg decoder](https://github.com/jellyfin/jell
 
 ## Version History
 
+- **1.12.1**: Timeshift no longer reconnects without a pause when the provider ends the stream
+  right away
 - **1.12.0**: Guide and channel list stay current while the app is left open, no duplicate
   programmes with several EPG sources, maintenance pages no longer wipe the guide, a failed reload
   keeps the channel list and is retried once, readable error messages, parental lock also covers
