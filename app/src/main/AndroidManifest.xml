@@ -6,6 +6,8 @@
     <!-- Android 17+: Playlists/Streams im Heimnetz (Tvheadend, NAS …). Wird nur angefragt,
          wenn eine Playlist-, Stream- oder EPG-Adresse tatsächlich ins lokale Netz zeigt. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- Erinnerungen an Sendungen (TV-Guide). Wird erst bei der ersten Erinnerung angefragt. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Updates aus GitHub-Releases installieren (Sideload-App ohne Play Store). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 

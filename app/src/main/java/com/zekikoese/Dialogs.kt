@@ -208,7 +208,8 @@ fun ActionsDialog(
     title: String,
     subtitle: String? = null,
     actions: List<DialogAction>,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    body: String? = null
 ) {
     DialogFrame(onDismiss = onDismiss, tvWidth = 460) {
         Text(
@@ -224,6 +225,15 @@ fun ActionsDialog(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (!body.isNullOrBlank()) {
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 8,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 12.dp)
             )
         }
         Spacer(Modifier.height(12.dp))
@@ -389,7 +399,7 @@ fun UpdateDialog(
         DialogTitle("Update verfügbar: ${release.version}")
         if (release.notes.isNotBlank()) {
             Text(
-                text = release.notes.take(600),
+                text = remember(release) { plainReleaseNotes(release.notes) },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 10,
@@ -565,11 +575,12 @@ fun CategoryPickerDialog(
     entries: List<CategoryEntry>,
     selectedKey: String?,
     onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    title: String = "Kategorie"
 ) {
     val selectedFocus = remember { FocusRequester() }
     DialogFrame(onDismiss = onDismiss, tvWidth = 460) {
-        DialogTitle("Kategorie")
+        DialogTitle(title)
         LazyColumn(modifier = Modifier.heightIn(max = if (LocalIsTv.current) 520.dp else 440.dp)) {
             items(entries) { entry ->
                 val selected = entry.key == selectedKey
@@ -625,6 +636,7 @@ fun EpgDayDialog(
     programmes: List<EpgProgramme>,
     catchupFrom: Long? = null,
     onPlayCatchup: (EpgProgramme) -> Unit = {},
+    onShowDetails: (EpgProgramme) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -652,7 +664,7 @@ fun EpgDayDialog(
                     ),
                     highlighted = isNow,
                     iconRes = if (replayable) R.drawable.ic_fast_rewind else null,
-                    onClick = { if (replayable) onPlayCatchup(programme) }
+                    onClick = { if (replayable) onPlayCatchup(programme) else onShowDetails(programme) }
                 )
             }
         }

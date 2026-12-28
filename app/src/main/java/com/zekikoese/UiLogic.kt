@@ -35,12 +35,23 @@ internal fun zapTarget(list: List<Channel>, currentUrl: String?, fallbackIndex: 
 }
 
 /**
- * Feste Sendernummern (1-basiert) nach der Reihenfolge der vollständigen Liste — unabhängig vom
- * gerade gewählten Kategorie-Filter. Steht ein Stream mehrfach in der Playlist, zählt der erste.
+ * Feste Sendernummern, unabhängig vom gewählten Kategorie-Filter: Nennt die Playlist selbst
+ * Nummern (tvg-chno), gelten diese — Sender ohne Angabe folgen dahinter. Sonst zählt die Position
+ * in der vollständigen Liste (1-basiert). Steht ein Stream mehrfach darin, zählt der erste.
  */
 internal fun channelNumberIndex(channels: List<Channel>): Map<String, Int> {
     val numbers = HashMap<String, Int>(channels.size * 2)
-    channels.forEachIndexed { index, channel -> numbers.putIfAbsent(channel.url, index + 1) }
+    if (channels.none { it.number != null }) {
+        channels.forEachIndexed { index, channel -> numbers.putIfAbsent(channel.url, index + 1) }
+        return numbers
+    }
+    val used = HashSet<Int>()
+    channels.forEach { channel ->
+        val number = channel.number ?: return@forEach
+        if (channel.url !in numbers && used.add(number)) numbers[channel.url] = number
+    }
+    var next = (used.maxOrNull() ?: 0) + 1
+    channels.forEach { if (it.url !in numbers) numbers[it.url] = next++ }
     return numbers
 }
 
@@ -220,5 +231,134 @@ internal fun epgUpdatedLabel(savedMs: Long, now: Long): String {
 /** Vorgeschlagener Dateiname beim Export, mit Datum — mehrere Sicherungen bleiben unterscheidbar. */
 internal fun backupFileName(now: Long): String =
     "zekiptv-backup-" + SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(now)) + ".json"
+
+/** Versionshinweise eines GitHub-Release ohne Markdown-Zeichen, für den Update-Dialog. */
+internal fun plainReleaseNotes(markdown: String): String = markdown.lines()
+    .map { line ->
+        val indent = line.takeWhile { it == ' ' }
+        val text = line.trim().trimStart('#').trim()
+            .replace("**", "").replace("`", "")
+            .replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "$1")
+        when {
+            text.startsWith("- ") || text.startsWith("* ") -> indent + "• " + text.drop(2)
+            else -> text
+        }
+    }
+    .joinToString("\n")
+    .replace(Regex("\n{3,}"), "\n\n")
+    .trim()
+
+// ---------- Suche ----------
+
+/** Treffer sortiert nach Nähe: Name beginnt mit dem Begriff, dann Wortanfang, dann irgendwo. */
+internal fun <T> rankedMatches(items: List<T>, query: String, name: (T) -> String): List<T> {
+    val starts = ArrayList<T>()
+    val words = ArrayList<T>()
+    val others = ArrayList<T>()
+    for (item in items) {
+        val text = name(item)
+        val index = text.indexOf(query, ignoreCase = true)
+        when {
+            index < 0 -> Unit
+            index == 0 -> starts += item
+            hasWordStart(text, query, index) -> words += item
+            else -> others += item
+        }
+    }
+    return starts + words + others
+}
+
+private fun hasWordStart(text: String, query: String, first: Int): Boolean {
+    var index = first
+    while (index >= 0) {
+        if (index == 0 || !text[index - 1].isLetterOrDigit()) return true
+        index = text.indexOf(query, index + 1, ignoreCase = true)
+    }
+    return false
+}
+
+// ---------- Kataloge ----------
+
+/** Sortierung der Film-/Serien-Raster; [id] wird gespeichert. */
+enum class CatalogSort(val id: String, val label: String) {
+    PROVIDER("", "Anbieter-Reihenfolge"),
+    NEWEST("newest", "Neu hinzugefügt"),
+    NAME("name", "A–Z"),
+    RATING("rating", "Beste Bewertung");
+
+    companion object {
+        fun of(id: String): CatalogSort = entries.firstOrNull { it.id == id } ?: PROVIDER
+    }
+}
+
+/** Sortiert einen Katalog; Titel ohne Datum bzw. Bewertung stehen hinten. */
+internal fun <T> sortedCatalog(
+    items: List<T>,
+    sort: CatalogSort,
+    name: (T) -> String,
+    added: (T) -> Long?,
+    rating: (T) -> String?
+): List<T> = when (sort) {
+    CatalogSort.PROVIDER -> items
+    CatalogSort.NEWEST -> items.sortedByDescending { added(it) ?: Long.MIN_VALUE }
+    CatalogSort.RATING -> items.map { it to (rating(it)?.replace(',', '.')?.toDoubleOrNull() ?: -1.0) }
+        .sortedByDescending { it.second }.map { it.first }
+    CatalogSort.NAME -> {
+        val collator = java.text.Collator.getInstance(Locale.GERMANY)
+        items.map { it to collator.getCollationKey(name(it).trim()) }.sortedBy { it.second }.map { it.first }
+    }
+}
+
+// ---------- Serien ----------
+
+/**
+ * Folge, mit der es weitergeht: die am weitesten hinten angefangene bzw. die nach der letzten
+ * gesehenen; null, wenn noch nichts gesehen wurde oder die Serie zu Ende ist.
+ */
+internal fun nextEpisodeToWatch(
+    episodes: List<SeriesEpisode>,
+    isStarted: (SeriesEpisode) -> Boolean,
+    isWatched: (SeriesEpisode) -> Boolean
+): SeriesEpisode? {
+    val last = episodes.indexOfLast { isStarted(it) || isWatched(it) }
+    if (last < 0) return null
+    return if (isStarted(episodes[last])) episodes[last] else episodes.getOrNull(last + 1)
+}
+
+/** Kurzform einer Folge, z. B. „S02E05“. */
+internal fun episodeCode(episode: SeriesEpisode): String = "S%02dE%02d".format(episode.season, episode.episode)
+
+/** Ende erreicht? Der Abspann (letzte Minute, bei kurzen Clips das letzte Zehntel) zählt als gesehen. */
+internal fun isFinished(positionMs: Long, durationMs: Long): Boolean =
+    durationMs > 0 && positionMs > durationMs - minOf(60_000L, durationMs / 10)
+
+// ---------- Spulen & Erinnerungen ----------
+
+/** Spulschritt per Links/Rechts: beim Halten der Taste ([repeat]) immer größer. */
+internal fun seekStepMs(forward: Boolean, repeat: Int): Long = when {
+    repeat < 12 -> if (forward) 30_000L else 10_000L
+    repeat < 40 -> 60_000L
+    else -> 120_000L
+} * if (forward) 1 else -1
+
+/** Position als „12:34“ bzw. „1:02:34“. */
+internal fun positionLabel(ms: Long): String {
+    val seconds = ms / 1000
+    return if (seconds < 3600) "%d:%02d".format(seconds / 60, seconds % 60)
+    else "%d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/** Nächstes „20:15“: heute, spät am Abend (ab 23:15) das von morgen. */
+internal fun primeTimeFor(now: Long): Long {
+    val calendar = java.util.Calendar.getInstance().apply {
+        timeInMillis = now
+        set(java.util.Calendar.HOUR_OF_DAY, 20)
+        set(java.util.Calendar.MINUTE, 15)
+        set(java.util.Calendar.SECOND, 0)
+        set(java.util.Calendar.MILLISECOND, 0)
+    }
+    if (now - calendar.timeInMillis >= 3 * 60 * 60_000L) calendar.add(java.util.Calendar.DAY_OF_MONTH, 1)
+    return calendar.timeInMillis
+}
 
 private const val DAY_MS = 24L * 60 * 60 * 1000

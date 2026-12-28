@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.MaterialTheme
@@ -65,8 +66,10 @@ fun VodDetailScreen(mainViewModel: MainViewModel) {
     val resumePositions by mainViewModel.resumePositions
 
     val vod = item ?: return
-    val vodUrl = mainViewModel.vodUrl(vod)
-    val resumeMs = vodUrl?.let { resumePositions[it] } ?: 0L
+    val vodKey = mainViewModel.vodKey(vod)
+    val resumeMs = vodKey?.let { resumePositions[it] } ?: 0L
+    val watched by mainViewModel.watched
+    val isWatched = vodKey != null && vodKey in watched
     val isFavorite = mainViewModel.vodFavKey(vod) in favorites
 
     // Zurück-Taste schließt die Detail-Seite.
@@ -104,7 +107,8 @@ fun VodDetailScreen(mainViewModel: MainViewModel) {
                 mainViewModel = mainViewModel,
                 vod = vod,
                 info = info,
-                vodUrl = vodUrl,
+                vodKey = vodKey,
+                isWatched = isWatched,
                 resumeMs = resumeMs,
                 isFavorite = isFavorite,
                 plotFallback = plotFallback
@@ -168,7 +172,10 @@ fun VodDetailScreen(mainViewModel: MainViewModel) {
             Spacer(Modifier.height(20.dp))
 
             // Aktionen
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 TvButton(
                     text = if (resumeMs > 10_000) "Fortsetzen (${resumeMs / 60_000} min)" else "Abspielen",
                     onClick = { mainViewModel.playVod(vod) },
@@ -176,11 +183,11 @@ fun VodDetailScreen(mainViewModel: MainViewModel) {
                     modifier = Modifier.focusRequester(playFocus)
                 )
 
-                if (resumeMs > 10_000 && vodUrl != null) {
+                if (resumeMs > 10_000 && vodKey != null) {
                     TvButton(
                         text = "Von vorn",
                         onClick = {
-                            mainViewModel.saveResume(vodUrl, 0)
+                            mainViewModel.saveResume(vodKey, 0)
                             mainViewModel.playVod(vod)
                         },
                         containerColor = Color.Transparent,
@@ -198,6 +205,17 @@ fun VodDetailScreen(mainViewModel: MainViewModel) {
                     icon = Icons.Filled.Star,
                     iconTint = if (isFavorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                 )
+
+                if (vodKey != null) {
+                    TvButton(
+                        text = if (isWatched) "Gesehen" else "Als gesehen markieren",
+                        onClick = { mainViewModel.toggleWatched(vodKey) },
+                        containerColor = Color.Transparent,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                        icon = if (isWatched) Icons.Filled.Check else null
+                    )
+                }
             }
 
             Spacer(Modifier.height(20.dp))
@@ -271,7 +289,8 @@ private fun PhoneVodDetailContent(
     mainViewModel: MainViewModel,
     vod: VodItem,
     info: VodInfo?,
-    vodUrl: String?,
+    vodKey: String?,
+    isWatched: Boolean,
     resumeMs: Long,
     isFavorite: Boolean,
     plotFallback: String
@@ -329,11 +348,11 @@ private fun PhoneVodDetailContent(
                 icon = Icons.Filled.PlayArrow
             )
 
-            if (resumeMs > 10_000 && vodUrl != null) {
+            if (resumeMs > 10_000 && vodKey != null) {
                 TvButton(
                     text = "Von vorn",
                     onClick = {
-                        mainViewModel.saveResume(vodUrl, 0)
+                        mainViewModel.saveResume(vodKey, 0)
                         mainViewModel.playVod(vod)
                     },
                     containerColor = Color.Transparent,
@@ -351,6 +370,17 @@ private fun PhoneVodDetailContent(
                 icon = Icons.Filled.Star,
                 iconTint = if (isFavorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
             )
+
+            if (vodKey != null) {
+                TvButton(
+                    text = if (isWatched) "Gesehen" else "Als gesehen markieren",
+                    onClick = { mainViewModel.toggleWatched(vodKey) },
+                    containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                    icon = if (isWatched) Icons.Filled.Check else null
+                )
+            }
         }
 
         Spacer(Modifier.height(16.dp))

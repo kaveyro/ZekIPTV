@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -68,6 +69,7 @@ import kotlin.math.roundToInt
 private const val HOUR_MS = 60 * 60_000L
 private const val GUIDE_PAST_MS = 3 * HOUR_MS     // Rückblick (Catch-up direkt aus dem Raster)
 private const val GUIDE_FUTURE_MS = 12 * HOUR_MS  // Vorschau
+private const val GUIDE_LIMIT_MS = 34 * HOUR_MS   // so weit reichen die geladenen Programmdaten
 
 /** Maße des Rasters: TV großzügig für 3 m Abstand, Handy kompakt. */
 private data class GuideDims(val channelWidth: Dp, val perMinute: Dp, val rowHeight: Dp)
@@ -77,7 +79,8 @@ private data class GuideDims(val channelWidth: Dp, val perMinute: Dp, val rowHei
  * gemeinsames Zeitfenster ([windowStart]) alle Zeilen gleichzeitig. Alle Sendungen des geladenen
  * Bereichs sind komponiert (nur weggeclippt), damit die D-Pad-Fokussuche auch die Sendung
  * außerhalb des Fensters findet; beim Fokussieren rückt das Fenster nach.
- * OK auf eine laufende Sendung schaltet um, auf eine vergangene (mit Archiv) startet Catch-up.
+ * OK auf eine laufende Sendung schaltet um; bei anderen (und per langem OK) öffnen sich die
+ * Einzelheiten mit Beschreibung, Archiv und Erinnerung.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -91,13 +94,15 @@ fun GuideScreen(mainViewModel: MainViewModel) {
     val allCount by mainViewModel.unhiddenChannelCount
     val selectedGroup by mainViewModel.selectedGroup
     val epgAvailable by mainViewModel.epgAvailable
-    val lastWatchedUrl by mainViewModel.lastWatchedUrl
+    val lastWatchedKey by mainViewModel.lastWatchedKey
     val tick by mainViewModel.epgTick // Minuten-Ticker: "Jetzt"-Linie und laufende Sendung aktuell halten
     val now = remember(tick) { System.currentTimeMillis() }
 
     val dims = if (isTv) GuideDims(240.dp, 6.dp, 72.dp) else GuideDims(116.dp, 4.dp, 64.dp)
-    val rangeStart = remember { floorToHalfHour(System.currentTimeMillis()) - GUIDE_PAST_MS }
-    val rangeEnd = remember { rangeStart + GUIDE_PAST_MS + GUIDE_FUTURE_MS }
+    // Komponierter Ausschnitt der Zeitachse; wandert mit, wenn weiter gesprungen wird (z. B. 20:15).
+    var rangeStart by remember { mutableLongStateOf(floorToHalfHour(System.currentTimeMillis()) - GUIDE_PAST_MS) }
+    val rangeEnd = rangeStart + GUIDE_PAST_MS + GUIDE_FUTURE_MS
+    val reminders by mainViewModel.reminders
     var windowStart by remember { mutableLongStateOf(floorToHalfHour(System.currentTimeMillis()) - HALF_HOUR_MS) }
     var showCategories by remember { mutableStateOf(false) }
     var programmeDialog by remember { mutableStateOf<Pair<Channel, EpgProgramme>?>(null) }
@@ -142,6 +147,16 @@ fun GuideScreen(mainViewModel: MainViewModel) {
                 windowStart = target.coerceIn(rangeStart, maxWindow)
             }
 
+            /** Springt auch über den komponierten Ausschnitt hinaus — bis ans Ende der Programmdaten. */
+            fun jumpTo(target: Long) {
+                val current = floorToHalfHour(System.currentTimeMillis())
+                val wanted = target.coerceIn(current - GUIDE_PAST_MS, current + GUIDE_LIMIT_MS)
+                if (wanted !in rangeStart..maxWindow) {
+                    rangeStart = (floorToHalfHour(wanted) - GUIDE_PAST_MS).coerceAtLeast(current - GUIDE_PAST_MS)
+                }
+                windowStart = wanted.coerceIn(rangeStart, rangeStart + GUIDE_PAST_MS + GUIDE_FUTURE_MS - spanMs)
+            }
+
             val totalWidth = dims.perMinute * ((rangeEnd - rangeStart) / 60_000f)
             val perMinutePx = with(LocalDensity.current) { dims.perMinute.toPx() }
             val offsetMinutes by animateFloatAsState(
@@ -154,12 +169,12 @@ fun GuideScreen(mainViewModel: MainViewModel) {
             val listState = rememberLazyListState()
             val guideFocus = remember { FocusRequester() }
             val pendingFocus by mainViewModel.pendingGuideFocus
-            val focusRow = channels.indexOfFirst { it.url == lastWatchedUrl }.coerceAtLeast(0)
+            val focusRow = channels.indexOfFirst { it.key == lastWatchedKey }.coerceAtLeast(0)
 
             // Beim Betreten: zur laufenden Sendung des zuletzt gesehenen Senders (TV: dort fokussieren).
             LaunchedEffect(pendingFocus, channels.size) {
                 if (!pendingFocus || channels.isEmpty()) return@LaunchedEffect
-                moveWindow(floorToHalfHour(System.currentTimeMillis()) - HALF_HOUR_MS)
+                jumpTo(floorToHalfHour(System.currentTimeMillis()) - HALF_HOUR_MS)
                 listState.scrollToItem((focusRow - 1).coerceAtLeast(0))
                 if (isTv) {
                     repeat(10) {
@@ -189,17 +204,23 @@ fun GuideScreen(mainViewModel: MainViewModel) {
                     )
                     TvButton(
                         text = "Früher",
-                        onClick = { moveWindow(windowStart - HOUR_MS) },
+                        onClick = { jumpTo(windowStart - HOUR_MS) },
                         containerColor = MaterialTheme.colorScheme.surfaceVariant,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     )
                     TvButton(
                         text = "Jetzt",
-                        onClick = { moveWindow(floorToHalfHour(System.currentTimeMillis()) - HALF_HOUR_MS) }
+                        onClick = { jumpTo(floorToHalfHour(System.currentTimeMillis()) - HALF_HOUR_MS) }
+                    )
+                    TvButton(
+                        text = "20:15",
+                        onClick = { jumpTo(floorToHalfHour(primeTimeFor(System.currentTimeMillis()))) },
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface
                     )
                     TvButton(
                         text = "Später",
-                        onClick = { moveWindow(windowStart + HOUR_MS) },
+                        onClick = { jumpTo(windowStart + HOUR_MS) },
                         containerColor = MaterialTheme.colorScheme.surfaceVariant,
                         contentColor = MaterialTheme.colorScheme.onSurface
                     )
@@ -278,7 +299,7 @@ fun GuideScreen(mainViewModel: MainViewModel) {
                             totalWidth = totalWidth,
                             shift = shift,
                             catchupFrom = mainViewModel.catchupFrom(channel),
-                            isCurrentChannel = channel.url == lastWatchedUrl,
+                            isCurrentChannel = channel.key == lastWatchedKey,
                             focusRequester = if (index == focusRow) guideFocus else null,
                             onChannelClick = { mainViewModel.selectChannel(channel, channels) },
                             onProgrammeClick = { programme ->
@@ -288,6 +309,10 @@ fun GuideScreen(mainViewModel: MainViewModel) {
                                 } else {
                                     programmeDialog = channel to programme
                                 }
+                            },
+                            onProgrammeLongClick = { programme -> programmeDialog = channel to programme },
+                            reminderStarts = remember(reminders, channel) {
+                                reminders.filter { it.channelKey == channel.key }.map { it.startMs }.toSet()
                             },
                             onProgrammeFocused = { programme ->
                                 moveWindow(
@@ -313,21 +338,52 @@ fun GuideScreen(mainViewModel: MainViewModel) {
     }
 
     programmeDialog?.let { (channel, programme) ->
-        val catchup = mainViewModel.catchupFrom(channel)
-        val replayable = catchup != null && programme.stopMs <= now && programme.startMs >= catchup
-        ActionsDialog(
-            title = programme.title,
-            subtitle = "${channel.name} · ${programmeTimeLabel(programme, now)}",
-            actions = buildList {
-                if (replayable) {
-                    add(DialogAction("Aus dem Archiv abspielen") { mainViewModel.playCatchup(channel, programme) })
-                }
-                add(DialogAction("Sender jetzt einschalten") { mainViewModel.selectChannel(channel, channels) })
-                add(DialogAction("Tagesprogramm des Senders") { mainViewModel.openEpgFor(channel) })
-            },
+        ProgrammeDialog(
+            mainViewModel = mainViewModel,
+            channel = channel,
+            programme = programme,
+            onTune = { mainViewModel.selectChannel(channel, channels) },
+            onShowDay = { mainViewModel.openEpgFor(channel) },
             onDismiss = { programmeDialog = null }
         )
     }
+}
+
+/** Einzelheiten einer Sendung: Beschreibung, Archiv, Erinnerung, Umschalten. */
+@Composable
+internal fun ProgrammeDialog(
+    mainViewModel: MainViewModel,
+    channel: Channel,
+    programme: EpgProgramme,
+    onTune: () -> Unit,
+    onShowDay: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val isTv = LocalIsTv.current
+    val now = System.currentTimeMillis()
+    val catchup = mainViewModel.catchupFrom(channel)
+    val replayable = catchup != null && programme.stopMs <= now && programme.startMs >= catchup
+    var description by remember(programme) { mutableStateOf<String?>(null) }
+    LaunchedEffect(programme) { description = mainViewModel.descriptionOf(programme) }
+    ActionsDialog(
+        title = programme.title,
+        subtitle = "${channel.name} · ${programmeTimeLabel(programme, now)}",
+        body = description,
+        actions = buildList {
+            if (replayable) {
+                add(DialogAction("Aus dem Archiv abspielen") { mainViewModel.playCatchup(channel, programme) })
+            }
+            if (programme.startMs > now) {
+                val set = mainViewModel.hasReminder(channel, programme)
+                add(DialogAction(if (set) "Erinnerung löschen" else "Erinnern") {
+                    mainViewModel.toggleReminder(channel, programme, isTv)
+                })
+            }
+            add(DialogAction("Sender jetzt einschalten", onClick = onTune))
+            if (onShowDay != null) add(DialogAction("Tagesprogramm des Senders", onClick = onShowDay))
+        },
+        onDismiss = onDismiss
+    )
 }
 
 @Composable
@@ -347,6 +403,8 @@ private fun GuideRow(
     focusRequester: FocusRequester?,
     onChannelClick: () -> Unit,
     onProgrammeClick: (EpgProgramme) -> Unit,
+    onProgrammeLongClick: (EpgProgramme) -> Unit,
+    reminderStarts: Set<Long>,
     onProgrammeFocused: (EpgProgramme) -> Unit
 ) {
     val isTv = LocalIsTv.current
@@ -451,6 +509,7 @@ private fun GuideRow(
                         },
                         focusRequester = if (isNow) focusRequester else null,
                         onClick = { onProgrammeClick(programme) },
+                        onLongClick = { onProgrammeLongClick(programme) },
                         onFocused = { onProgrammeFocused(programme) }
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -459,6 +518,15 @@ private fun GuideRow(
                                     painter = painterResource(R.drawable.ic_fast_rewind),
                                     contentDescription = "Aus dem Archiv abspielbar",
                                     tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            if (programme.startMs in reminderStarts) {
+                                Icon(
+                                    imageVector = Icons.Filled.Notifications,
+                                    contentDescription = "Erinnerung gesetzt",
+                                    tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
@@ -507,6 +575,7 @@ private fun GuideCell(
     restColor: Color,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onFocused: () -> Unit,
     content: @Composable () -> Unit
 ) {
@@ -519,6 +588,7 @@ private fun GuideCell(
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .tvFocusFrame(
                 onClick = onClick,
+                onLongClick = onLongClick,
                 shape = RoundedCornerShape(8.dp),
                 focusedScale = 1f, // im Raster nicht vergrößern — sonst überdeckt die Zelle die Nachbarn
                 restColor = restColor,

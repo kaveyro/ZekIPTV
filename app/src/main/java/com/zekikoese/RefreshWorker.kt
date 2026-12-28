@@ -32,6 +32,8 @@ class RefreshWorker(
         val channels = runCatching {
             Http.maybeGunzip(Http.openStream(url)).use { M3uParser().parse(it) }
         }.getOrNull()
+        // Inzwischen in der App eine andere Playlist gewählt? Dann deren Sender nicht überschreiben.
+        if (repository.urlFlow.first() != url) return@withContext Result.success()
         if (channels != null && channels.isNotEmpty()) {
             repository.saveChannels(channels)
         }
@@ -42,8 +44,12 @@ class RefreshWorker(
         if (epgChannels.isNotEmpty() && sources.isNotEmpty()) {
             runCatching {
                 val result = EpgFetcher.fetch(epgChannels, sources)
-                if (result.programmes.isNotEmpty()) {
-                    repository.saveEpgCache(result.programmes, result.nameToId)
+                val old = if (result.failedSources > 0) repository.loadEpgCache() else null
+                val merged = EpgFetcher.merge(
+                    epgChannels, old?.programmes.orEmpty(), old?.nameToId.orEmpty(), result
+                )
+                if (merged != null && merged.programmes.isNotEmpty()) {
+                    repository.saveEpgCache(merged.programmes, merged.nameToId, merged.keptIds)
                 }
             }
         }

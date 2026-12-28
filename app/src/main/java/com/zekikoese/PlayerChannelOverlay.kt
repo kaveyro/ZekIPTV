@@ -146,7 +146,7 @@ fun PlayerChannelOverlay(
                 itemsIndexed(channels, key = { index, _ -> channelKeys[index] }) { index, channel ->
                     ChannelRow(
                         channel = channel,
-                        isFavorite = channel.url in favorites,
+                        isFavorite = channel.key in favorites,
                         epg = mainViewModel.epgFor(channel),
                         // Laufenden Sender markieren — der Fokus allein geht beim Scrollen verloren.
                         isCurrent = channel.url == currentUrl,

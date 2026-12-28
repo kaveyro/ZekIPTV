@@ -13,7 +13,9 @@ data class EpgProgramme(
     val channelId: String,
     val startMs: Long,
     val stopMs: Long,
-    val title: String
+    val title: String,
+    /** Untertitel/Beschreibung; nur direkt nach dem Parsen gefüllt, sonst per Datenbank nachladen. */
+    val description: String? = null
 )
 
 /** Ergebnis eines XMLTV-Durchlaufs. */
@@ -117,10 +119,10 @@ class XmltvParser(
                             start != null && stop != null &&
                             stop > nowMs - pastWindowMs && start < nowMs + futureWindowMs
                         if (relevant) {
-                            val title = readTitle(parser)
+                            val (title, description) = readDetails(parser)
                             if (title != null) {
                                 programmes.getOrPut(channelId) { mutableListOf() }
-                                    .add(EpgProgramme(channelId, start, stop, title))
+                                    .add(EpgProgramme(channelId, start, stop, title, description))
                             }
                         } else {
                             skipElement(parser)
@@ -170,21 +172,35 @@ class XmltvParser(
         return names
     }
 
-    /** Liest den ersten <title> innerhalb des aktuellen <programme>-Elements. */
-    private fun readTitle(parser: XmlPullParser): String? {
+    // Beschreibungen sind der größte Teil eines EPG — Gesamtmenge begrenzen (Speicher am Fire TV).
+    private var descriptionBudget = MAX_DESCRIPTION_TOTAL
+
+    /** Liest Titel und Beschreibung (Untertitel + Text) des aktuellen <programme>-Elements. */
+    private fun readDetails(parser: XmlPullParser): Pair<String?, String?> {
         var title: String? = null
+        var subtitle: String? = null
+        var text: String? = null
         var event = parser.next()
         while (!(event == XmlPullParser.END_TAG && parser.name == "programme")) {
             if (event == XmlPullParser.START_TAG) {
                 if (parser.name == "title" && title == null) {
                     title = parser.nextText().trim().ifEmpty { null }
+                } else if (parser.name == "sub-title" && subtitle == null && descriptionBudget > 0) {
+                    subtitle = parser.nextText().trim().ifEmpty { null }
+                } else if (parser.name == "desc" && text == null && descriptionBudget > 0) {
+                    text = parser.nextText().trim().ifEmpty { null }
                 } else {
                     skipElement(parser)
                 }
             }
             event = parser.next()
         }
-        return title
+        val full = listOfNotNull(subtitle, text).joinToString("\n").ifEmpty { null }
+        val description = full?.let {
+            if (it.length <= MAX_DESCRIPTION) it else it.take(MAX_DESCRIPTION).trimEnd() + "…"
+        }
+        descriptionBudget -= description?.length ?: 0
+        return title to description
     }
 
     // Pro Parser-Instanz wiederverwendet (statt pro Sendung neu erzeugt); eine Instanz
@@ -217,6 +233,9 @@ class XmltvParser(
     }
 
     companion object {
+        private const val MAX_DESCRIPTION = 500
+        private const val MAX_DESCRIPTION_TOTAL = 6_000_000 // Zeichen, höchstens ca. 12 MB
+
         /**
          * Schließt Lücken: Wenn eine Sendung keine Endzeit hat (oder diese unrealistisch weit
          * in der Zukunft liegt), wird sie auf den Beginn der nächsten Sendung gesetzt.

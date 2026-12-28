@@ -1,7 +1,10 @@
 package com.zekikoese
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.Reader
+import java.io.StringReader
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -19,7 +22,10 @@ data class VodItem(
     val name: String,
     val icon: String?,
     val categoryId: String?,
-    val ext: String
+    val ext: String,
+    /** Zeitpunkt der Aufnahme in den Katalog (Unix-Sekunden), für „Neu hinzugefügt“. */
+    val added: Long? = null,
+    val rating: String? = null
 )
 
 /** Eine Serie aus dem Katalog des Anbieters (inkl. Metadaten für die Detail-Ansicht). */
@@ -31,7 +37,9 @@ data class SeriesItem(
     val plot: String? = null,
     val genre: String? = null,
     val releaseDate: String? = null,
-    val rating: String? = null
+    val rating: String? = null,
+    /** Letzte Änderung (Unix-Sekunden), für „Neu hinzugefügt“. */
+    val added: Long? = null
 )
 
 /** Detail-Metadaten eines Films (get_vod_info). */
@@ -51,7 +59,9 @@ data class SeriesEpisode(
     val title: String,
     val season: Int,
     val episode: Int,
-    val ext: String
+    val ext: String,
+    val plot: String? = null,
+    val duration: String? = null
 )
 
 /** Konto-Status beim Anbieter (player_api.php ohne action). */
@@ -131,7 +141,9 @@ data class PlayingMedia(
     val title: String,
     val isLive: Boolean,
     val userAgent: String? = null,
-    val referrer: String? = null
+    val referrer: String? = null,
+    /** Schlüssel für Position und Gesehen-Haken (siehe StreamKeys.kt). */
+    val key: String = url
 )
 
 /**
@@ -160,8 +172,25 @@ fun detectXtream(playlistUrl: String): XtreamAccount? {
  */
 class XtreamApi(
     private val account: XtreamAccount,
+    private val openReader: ((String) -> Reader)? = null, // für große Kataloge; sonst fetchText
     private val fetchText: (String) -> String = Http::readText
 ) {
+
+    /** Anbieter unabhängig von den Zugangsdaten. */
+    val host: String = providerHost(account.baseUrl)
+
+    fun vodKey(id: Int): String = "xt:$host/movie/$id"
+    fun episodeKey(id: String): String = "xt:$host/series/$id"
+    fun seriesKey(id: Int): String = "xt:$host/show/$id"
+
+    /**
+     * Adresse eines früher gestarteten Titels mit den heutigen Zugangsdaten — nach einem neuen
+     * Zugang beim selben Anbieter bleibt „Weiter schauen“ damit abspielbar.
+     */
+    fun currentUrl(key: String, savedUrl: String): String {
+        val kind = listOf("movie", "series").firstOrNull { key.startsWith("xt:$host/$it/") } ?: return savedUrl
+        return "${account.baseUrl}/$kind/$pathCredentials/${savedUrl.substringAfterLast('/')}"
+    }
 
     private val credentials: String
         get() {
@@ -202,13 +231,11 @@ class XtreamApi(
 
     /** Live-Sender mit Archiv (Catch-up): Stream-ID -> Archivtiefe in Tagen. */
     fun getLiveArchiveDays(): Map<String, Int> {
-        val array = JSONArray(fetchText(apiUrl("get_live_streams")))
         return buildMap {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val id = obj.optString("stream_id").ifEmpty { null } ?: continue
+            forEachObject("get_live_streams") { obj ->
+                val id = obj.optString("stream_id").ifEmpty { null } ?: return@forEachObject
                 // tv_archive kommt je nach Panel als 1 oder "1".
-                if (obj.optString("tv_archive") != "1") continue
+                if (obj.optString("tv_archive") != "1") return@forEachObject
                 val days = obj.optString("tv_archive_duration").toIntOrNull() ?: 0
                 if (days > 0) put(id, days)
             }
@@ -234,20 +261,20 @@ class XtreamApi(
         parseCategories(fetchText(apiUrl("get_series_categories")))
 
     fun getVodStreams(): List<VodItem> {
-        val array = JSONArray(fetchText(apiUrl("get_vod_streams")))
         return buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
+            forEachObject("get_vod_streams") { obj ->
                 val id = obj.optInt("stream_id", -1)
                 val name = obj.optString("name")
-                if (id < 0 || name.isEmpty()) continue
+                if (id < 0 || name.isEmpty()) return@forEachObject
                 add(
                     VodItem(
                         id = id,
                         name = name,
                         icon = obj.optString("stream_icon").ifEmpty { null },
                         categoryId = obj.optString("category_id").ifEmpty { null },
-                        ext = obj.optString("container_extension").ifEmpty { "mp4" }
+                        ext = obj.optString("container_extension").ifEmpty { "mp4" },
+                        added = obj.optString("added").toLongOrNull(),
+                        rating = ratingOf(obj)
                     )
                 )
             }
@@ -255,13 +282,11 @@ class XtreamApi(
     }
 
     fun getSeries(): List<SeriesItem> {
-        val array = JSONArray(fetchText(apiUrl("get_series")))
         return buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
+            forEachObject("get_series") { obj ->
                 val id = obj.optInt("series_id", -1)
                 val name = obj.optString("name")
-                if (id < 0 || name.isEmpty()) continue
+                if (id < 0 || name.isEmpty()) return@forEachObject
                 add(
                     SeriesItem(
                         id = id,
@@ -271,11 +296,23 @@ class XtreamApi(
                         plot = obj.optString("plot").ifEmpty { null },
                         genre = obj.optString("genre").ifEmpty { null },
                         releaseDate = obj.optString("releaseDate").ifEmpty { null },
-                        rating = obj.optString("rating").ifEmpty { null }?.takeIf { it != "0" }
+                        rating = ratingOf(obj),
+                        added = obj.optString("last_modified").toLongOrNull()
                     )
                 )
             }
         }.distinctBy { it.id }
+    }
+
+    private fun ratingOf(obj: JSONObject): String? =
+        obj.optString("rating").ifEmpty { null }?.takeIf { it != "0" && it != "null" }
+
+    /** Durchläuft ein JSON-Array der API Objekt für Objekt, ohne die ganze Antwort zu laden. */
+    private inline fun forEachObject(action: String, block: (JSONObject) -> Unit) {
+        val url = apiUrl(action)
+        (openReader?.invoke(url) ?: StringReader(fetchText(url))).use { reader ->
+            JsonObjects(reader).forEach { block(JSONObject(it)) }
+        }
     }
 
     /** Detail-Metadaten eines Films (Plot, Jahr, Bewertung, …). */
@@ -305,13 +342,17 @@ class XtreamApi(
                 val ep = seasonArray.optJSONObject(i) ?: continue
                 val id = ep.optString("id")
                 if (id.isEmpty()) continue
+                val info = ep.optJSONObject("info")
+                fun field(name: String): String? = info?.optString(name)?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
                 result.add(
                     SeriesEpisode(
                         id = id,
                         title = ep.optString("title").ifEmpty { "Episode" },
                         season = ep.optInt("season", seasonKey.toIntOrNull() ?: 0),
                         episode = ep.optInt("episode_num", i + 1),
-                        ext = ep.optString("container_extension").ifEmpty { "mp4" }
+                        ext = ep.optString("container_extension").ifEmpty { "mp4" },
+                        plot = field("plot") ?: field("overview"),
+                        duration = field("duration")?.takeIf { it != "00:00:00" }
                     )
                 )
             }
@@ -335,5 +376,51 @@ class XtreamApi(
                 if (id.isNotEmpty() && name.isNotEmpty()) put(id, name)
             }
         }
+    }
+}
+
+/**
+ * Zerlegt ein JSON-Array aus einem Strom in die Texte seiner Objekte. Kataloge großer Anbieter
+ * sind zweistellige MB groß; als ein String plus Objektbaum sprengt das den Speicher schwacher
+ * TV-Sticks. Elemente, die keine Objekte sind, werden übersprungen.
+ */
+internal class JsonObjects(private val reader: Reader) : Sequence<String> {
+    override fun iterator(): Iterator<String> = iterator {
+        val buffer = CharArray(16 * 1024)
+        val current = StringBuilder()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var started = false
+        while (true) {
+            val read = reader.read(buffer)
+            if (read < 0) break
+            for (i in 0 until read) {
+                val c = buffer[i]
+                if (!started) {
+                    // Kein Array (z. B. Fehlerseite oder {"user_info": …}): wie bisher als Fehler melden.
+                    if (c.isWhitespace() || c == '\uFEFF') continue
+                    if (c != '[') throw JSONException("Unerwartete Antwort des Servers")
+                    started = true
+                    continue
+                }
+                if (depth > 0) current.append(c)
+                when {
+                    inString -> when {
+                        escaped -> escaped = false
+                        c == '\\' -> escaped = true
+                        c == '"' -> inString = false
+                    }
+                    c == '"' -> inString = true
+                    c == '{' -> if (depth++ == 0) current.append(c)
+                    c == '}' && depth > 0 -> if (--depth == 0) {
+                        yield(current.toString())
+                        current.setLength(0)
+                    }
+                }
+            }
+        }
+        if (!started) throw JSONException("Leere Antwort des Servers")
+        if (depth > 0) throw JSONException("Antwort des Servers unvollständig")
     }
 }

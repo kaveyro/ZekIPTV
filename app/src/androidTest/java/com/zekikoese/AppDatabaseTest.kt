@@ -50,6 +50,18 @@ class AppDatabaseTest {
     }
 
     @Test
+    fun catalogsAreKeptPerProvider() {
+        val vod = listOf(VodItem(2, "B", "i", "7", "mkv", 99L, "7.1"), VodItem(1, "A", null, null, "mp4"))
+        val series = listOf(SeriesItem(5, "S", "c", "3", "p", "g", "2020", "8", 12L), SeriesItem(6, "T", null, null))
+        db.replaceVod("host|u", mapOf("7" to "Action", "1" to "Kinder"), vod)
+        db.replaceSeries("host|u", mapOf("3" to "Drama"), series)
+        assertEquals(vod, db.readVod("host|u")!!.items)
+        assertEquals(listOf("7", "1"), db.readVod("host|u")!!.categories.keys.toList())
+        assertEquals(series, db.readSeries("host|u")!!.items)
+        assertNull(db.readVod("anderer|u"))
+    }
+
+    @Test
     fun largePlaylistIsStoredCompletely() {
         val channels = List(60_000) { Channel("Sender $it", "http://h/live/u/p/$it.ts", group = "G${it % 50}") }
         db.replaceChannels(channels)
@@ -69,6 +81,14 @@ class AppDatabaseTest {
         assertEquals(mapOf("daserste" to "das.erste"), read.second)
         // maxAge < 0: jeder Cache gilt als veraltet
         assertNull(db.readEpg(-1))
+        // Kanäle nicht erreichbarer Quellen bleiben samt Beschreibung erhalten.
+        db.replaceEpg(mapOf("zdf" to listOf(EpgProgramme("zdf", 1_500, 2_500, "heute", "Nachrichten"))), emptyMap())
+        db.replaceEpg(
+            mapOf("zdf" to read.first["zdf"]!!, "das.erste" to read.first["das.erste"]!!), emptyMap(), keepIds = setOf("zdf")
+        )
+        assertEquals(programmes, db.readEpg(60_000)!!.first)
+        assertEquals("Nachrichten", db.programmeDescription("zdf", 1_500))
+        assertNull(db.programmeDescription("das.erste", 1_000))
         db.clearEpg()
         assertNull(db.readEpg(Long.MAX_VALUE))
     }

@@ -8,11 +8,15 @@ import androidx.core.content.ContextCompat
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,15 +54,25 @@ data class EpgNowNext(
 
 /** Eintrag der "Weiter schauen"-Reihe auf dem Home-Bildschirm. */
 data class ContinueWatchingItem(
+    val key: String,
     val url: String,
     val title: String,
     val poster: String?,
     val positionMs: Long,
-    val durationMs: Long
+    val durationMs: Long,
+    val seriesId: Int? = null
 ) {
     /** Fortschritt 0..1, sofern die Gesamtdauer bekannt ist. */
     val progress: Float? get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else null
 }
+
+/** Treffer der globalen Suche; [query] = Suchbegriff, für den sie gelten. */
+data class SearchHits(
+    val query: String = "",
+    val channels: List<Channel> = emptyList(),
+    val vod: List<VodItem> = emptyList(),
+    val series: List<SeriesItem> = emptyList()
+)
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -87,6 +101,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val resizeMode = mutableStateOf("fit") // fit | zoom | fill (Bildformat im Player)
     val autoFrameRate = mutableStateOf(false) // TV: Bildwiederholrate an das Video anpassen
     val timeshift = mutableStateOf(false) // Live-TV pausieren/zurückspulen (lokale Aufnahme)
+    val dpadZap = mutableStateOf(false) // TV: HOCH/RUNTER im Player schaltet um
+    val vodSort = mutableStateOf(CatalogSort.PROVIDER)
+    val seriesSort = mutableStateOf(CatalogSort.PROVIDER)
 
     // Jugendschutz: PIN schützt ausgeblendete Kategorien und den Backup-Import.
     val parentalPin = mutableStateOf("")
@@ -117,7 +134,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val updateInProgress = mutableStateOf(false)
     private var updateJob: Job? = null
     private var afterLocalNetworkPermission: (() -> Unit)? = null
+    // Kataloge in der gewählten Sortierung; die Reihenfolge des Anbieters bleibt separat erhalten.
     val vodItems = mutableStateOf<List<VodItem>>(emptyList())
+    private var vodCatalog: List<VodItem> = emptyList()
+    private var seriesCatalog: List<SeriesItem> = emptyList()
+    private var vodLoadedAt = 0L
+    private var seriesLoadedAt = 0L
     val vodCategories = mutableStateOf<Map<String, String>>(emptyMap())
     val selectedVodCategory = mutableStateOf<String?>(null)
     val seriesItems = mutableStateOf<List<SeriesItem>>(emptyList())
@@ -173,13 +195,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val playingMedia = mutableStateOf<PlayingMedia?>(null)
     val resumePositions = mutableStateOf<Map<String, Long>>(emptyMap())
 
-    // Home: zuletzt gesehene Sender (URLs, neueste zuerst) + Metadaten angefangener Streams
-    private val recentChannelUrls = mutableStateOf<List<String>>(emptyList())
+    val watched = mutableStateOf<Set<String>>(emptySet()) // gesehene Filme/Episoden (Schlüssel)
+
+    // Serie der laufenden Episode — für „Nächste Folge“.
+    private data class SeriesRef(val id: Int, val name: String, val cover: String?)
+    private var queueSeries: SeriesRef? = null
+    private val episodeQueue = mutableStateOf<List<SeriesEpisode>>(emptyList())
+
+    // Home: zuletzt gesehene Sender (Schlüssel, neueste zuerst) + Metadaten angefangener Streams
+    private val recentChannelKeys = mutableStateOf<List<String>>(emptyList())
     private val watchMeta = mutableStateOf<Map<String, WatchMeta>>(emptyMap())
     val sleepTimerMinutes = mutableStateOf<Int?>(null)
     private var sleepJob: Job? = null
+    val sleepWarningSeconds = mutableStateOf<Int?>(null) // letzte Minute vor dem Abschalten
+
+    // Erinnerungen an kommende Sendungen; fällig = Hinweis in der App anzeigen.
+    val reminders = mutableStateOf<List<Reminder>>(emptyList())
+    val dueReminder = mutableStateOf<Reminder?>(null)
+    val notificationPermissionRequest = mutableStateOf(false)
+    private var pendingChannelKey: String? = null // aus einer Benachrichtigung, bis die Sender geladen sind
 
     // Laufende Ladevorgänge — verhindern parallele Doppel-Downloads.
+    private var playlistJob: Job? = null
+    private var accountJob: Job? = null
     private var epgJob: Job? = null
     private var vodJob: Job? = null
     private var seriesJob: Job? = null
@@ -201,9 +239,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // Ausgeblendete Live-Kategorien (Einstellungen) — erscheinen weder im Filter noch in "Alle"/Suche.
     val hiddenGroups = mutableStateOf<Set<String>>(emptySet())
-    // Ausgeblendete Film-/Serien-Kategorien (Kategorie-IDs des Anbieters).
-    val hiddenVodCategories = mutableStateOf<Set<String>>(emptySet())
-    val hiddenSeriesCategories = mutableStateOf<Set<String>>(emptySet())
+    // Ausgeblendete Film-/Serien-Kategorien aller Anbieter ("host|ID") — dieselbe Nummer bedeutet
+    // bei jedem Anbieter etwas anderes. Darunter nur die des aktiven Anbieters (IDs).
+    private val hiddenVodStored = mutableStateOf<Set<String>>(emptySet())
+    private val hiddenSeriesStored = mutableStateOf<Set<String>>(emptySet())
+    val hiddenVodCategories: State<Set<String>> = derivedStateOf { currentCategories(hiddenVodStored.value) }
+    val hiddenSeriesCategories: State<Set<String>> = derivedStateOf { currentCategories(hiddenSeriesStored.value) }
+
+    private fun categoryPrefix(): String = xtreamAccount.value?.let { providerHost(it.baseUrl) }.orEmpty() + "|"
+
+    private fun currentCategories(stored: Set<String>): Set<String> {
+        val prefix = categoryPrefix()
+        // Einträge ohne Anbieter stammen aus älteren Versionen (Umstellung läuft beim Start).
+        return stored.mapNotNullTo(HashSet()) {
+            if (it.startsWith(prefix)) it.removePrefix(prefix) else it.takeIf { id -> '|' !in id }
+        }
+    }
 
     // Suchverlauf (letzte Suchbegriffe, neueste zuerst).
     val searchHistory = mutableStateOf<List<String>>(emptyList())
@@ -242,7 +293,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         buildList {
             // Nur zeigen, wenn es LIVE-Favoriten gibt — der Favoriten-Speicher enthält auch
             // Film-/Serien-Favoriten, und eine leere Pseudogruppe leert sonst die Senderliste.
-            if (allChannels.value.any { it.url in favorites.value }) add(FAVORITES_GROUP)
+            if (favoriteChannels.value.isNotEmpty()) add(FAVORITES_GROUP)
             addAll(
                 allChannels.value.mapNotNull { it.group }.distinct().sorted()
                     .filter { it !in hiddenGroups.value }
@@ -261,7 +312,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             allChannels.value.forEach { channel ->
                 channel.group?.let { put(it, (get(it) ?: 0) + 1) }
             }
-            put(FAVORITES_GROUP, allChannels.value.filter { it.url in favorites.value }.distinctBy { it.url }.size)
+            put(FAVORITES_GROUP, favoriteChannels.value.size)
         }
     }
 
@@ -270,40 +321,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         allChannels.value.count { it.group == null || it.group !in hiddenGroups.value }
     }
 
-    /** Nach Gruppe und Suchbegriff gefilterte Kanäle. */
-    val visibleChannels: State<List<Channel>> = derivedStateOf {
-        val group = selectedGroup.value
-        val query = searchQuery.value.trim()
-        allChannels.value.asSequence()
-            .filter { channel ->
-                when (group) {
-                    null -> channel.group == null || channel.group !in hiddenGroups.value
-                    FAVORITES_GROUP -> channel.url in favorites.value
-                    else -> channel.group == group
-                }
-            }
-            .filter { query.isEmpty() || it.name.contains(query, ignoreCase = true) }
-            .toList()
-    }
+    /** Kanäle der gewählten Gruppe. */
+    val visibleChannels: State<List<Channel>> = derivedStateOf { channelsForGroup(selectedGroup.value) }
 
-    /** Feste Sendernummern nach der Reihenfolge unter "Alle" (für Info-Leiste und Direktwahl). */
+    /** Feste Sendernummern (für Info-Leiste und Direktwahl), siehe [channelNumberIndex]. */
     private val channelNumbers: State<Map<String, Int>> = derivedStateOf {
         channelNumberIndex(channelsForGroup(null))
+    }
+
+    private val channelsByNumber: State<Map<Int, Channel>> = derivedStateOf {
+        val numbers = channelNumbers.value
+        buildMap {
+            channelsForGroup(null).forEach { channel ->
+                numbers[channel.url]?.let { if (it !in this) put(it, channel) }
+            }
+        }
     }
 
     fun channelNumberOf(channel: Channel): Int? = channelNumbers.value[channel.url]
 
     /** Zuletzt gesehener Sender — wird in der Live-Liste markiert. */
-    val lastWatchedUrl: State<String?> = derivedStateOf { recentChannelUrls.value.firstOrNull() }
+    val lastWatchedKey: State<String?> = derivedStateOf { recentChannelKeys.value.firstOrNull() }
 
     /** Nach Kategorie gefilterte Filme (FAV_CATEGORY = nur Favoriten). */
     val visibleVod: State<List<VodItem>> = derivedStateOf {
         val category = selectedVodCategory.value
         val hidden = hiddenVodCategories.value
+        val locked = parentalPin.value.isNotEmpty()
+        val favs = favorites.value
         vodItems.value.filter { item ->
             when (category) {
                 null -> item.categoryId == null || item.categoryId !in hidden
-                FAV_CATEGORY -> vodFavKey(item) in favorites.value
+                // Mit Jugendschutz-PIN bleiben auch Favoriten ausgeblendeter Kategorien verborgen.
+                FAV_CATEGORY -> vodFavKey(item) in favs && !(locked && item.categoryId in hidden)
                 else -> item.categoryId == category
             }
         }
@@ -313,10 +363,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val visibleSeries: State<List<SeriesItem>> = derivedStateOf {
         val category = selectedSeriesCategory.value
         val hidden = hiddenSeriesCategories.value
+        val locked = parentalPin.value.isNotEmpty()
+        val favs = favorites.value
         seriesItems.value.filter { item ->
             when (category) {
                 null -> item.categoryId == null || item.categoryId !in hidden
-                FAV_CATEGORY -> seriesFavKey(item) in favorites.value
+                FAV_CATEGORY -> seriesFavKey(item) in favs && !(locked && item.categoryId in hidden)
                 else -> item.categoryId == category
             }
         }
@@ -354,29 +406,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Anzahl favorisierter Filme (für die ★-Kategorie). */
     val vodFavoriteCount: State<Int> = derivedStateOf {
-        vodItems.value.count { vodFavKey(it) in favorites.value }
+        val hidden = if (parentalPin.value.isNotEmpty()) hiddenVodCategories.value else emptySet()
+        val favs = favorites.value
+        vodItems.value.count { vodFavKey(it) in favs && it.categoryId !in hidden }
     }
 
     /** Anzahl favorisierter Serien (für die ★-Kategorie). */
     val seriesFavoriteCount: State<Int> = derivedStateOf {
-        seriesItems.value.count { seriesFavKey(it) in favorites.value }
+        val hidden = if (parentalPin.value.isNotEmpty()) hiddenSeriesCategories.value else emptySet()
+        val favs = favorites.value
+        seriesItems.value.count { seriesFavKey(it) in favs && it.categoryId !in hidden }
     }
 
     // ---------- Home-Reihen ----------
 
     /** Zuletzt gesehene Sender (gegen die geladene Playlist aufgelöst). */
     val recentChannels: State<List<Channel>> = derivedStateOf {
-        val byUrl = allChannels.value.associateBy { it.url }
-        recentChannelUrls.value.mapNotNull { byUrl[it] }.filterNot(::hiddenByParental)
+        val keys = recentChannelKeys.value
+        val wanted = keys.toHashSet()
+        val byKey = allChannels.value.filter { it.key in wanted }.associateBy { it.key }
+        keys.mapNotNull { byKey[it] }.filterNot(::hiddenByParental)
     }
 
-    /** Favorisierte Sender (für die Home-Reihe; VOD/Serien-Favoriten laufen über die Tabs). */
+    /** Favorisierte Sender (Home-Reihe und ★-Gruppe; VOD/Serien-Favoriten laufen über die Tabs). */
     val favoriteChannels: State<List<Channel>> = derivedStateOf {
-        allChannels.value.filter { it.url in favorites.value }.distinctBy { it.url }
-            .filterNot(::hiddenByParental)
+        val favs = favorites.value
+        allChannels.value.filter { it.key in favs }.distinctBy { it.key }.filterNot(::hiddenByParental)
     }
 
-    /** Mit Jugendschutz-PIN erscheinen Sender ausgeblendeter Kategorien auch nicht auf Home. */
+    /**
+     * Mit Jugendschutz-PIN erscheinen Sender ausgeblendeter Kategorien auch nicht auf Home und
+     * unter den Favoriten.
+     */
     private fun hiddenByParental(channel: Channel): Boolean =
         parentalPin.value.isNotEmpty() && channel.group != null && channel.group in hiddenGroups.value
 
@@ -384,47 +445,112 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val continueWatching: State<List<ContinueWatchingItem>> = derivedStateOf {
         val resumes = resumePositions.value
         watchMeta.value.entries
-            .filter { (url, _) -> (resumes[url] ?: 0L) > 10_000 }
+            .filter { (key, _) -> (resumes[key] ?: 0L) > 10_000 }
             .sortedByDescending { it.value.ts }
             .take(15)
-            .map { (url, meta) ->
-                ContinueWatchingItem(url, meta.title, meta.poster, resumes[url] ?: 0L, meta.durationMs)
+            .map { (key, meta) ->
+                ContinueWatchingItem(
+                    key, meta.url.ifEmpty { key }, meta.title, meta.poster, resumes[key] ?: 0L, meta.durationMs, meta.seriesId
+                )
             }
     }
 
     /** Startet einen angefangenen Titel erneut — der Player setzt über resumeFor() automatisch fort. */
     fun playContinueWatching(item: ContinueWatchingItem) {
-        playingMedia.value = PlayingMedia(item.url, item.title, isLive = false)
+        val api = xtream
+        val streamUrl = api?.currentUrl(item.key, item.url) ?: item.url
+        playingMedia.value = PlayingMedia(streamUrl, item.title, isLive = false, key = item.key)
+        // Rückt in der Reihe nach vorn.
+        viewModelScope.launch {
+            repository.saveWatchMeta(item.key, streamUrl, item.title, item.poster, item.seriesId)
+        }
+        // Folgen der Serie nachladen, damit am Ende die nächste angeboten werden kann.
+        episodeQueue.value = emptyList()
+        val seriesId = item.seriesId ?: return
+        if (api == null || item.key != api.episodeKey(item.key.substringAfterLast('/'))) return // anderer Anbieter
+        val name = seriesCatalog.firstOrNull { it.id == seriesId }?.name ?: item.title.replace(EPISODE_SUFFIX, "")
+        val series = SeriesRef(seriesId, name, item.poster)
+        queueSeries = series
+        viewModelScope.launch {
+            val episodes = onIo { api.getSeriesEpisodes(seriesId) }.getOrNull() ?: return@launch
+            if (queueSeries === series && playingMedia.value?.key == item.key) episodeQueue.value = episodes
+        }
+    }
+
+    /** Folge nach der laufenden Episode; null bei Filmen, am Serienende oder solange unbekannt. */
+    val upNext: State<SeriesEpisode?> = derivedStateOf {
+        val key = playingMedia.value?.key
+        val api = xtream
+        if (key == null || api == null) return@derivedStateOf null
+        val queue = episodeQueue.value
+        val index = queue.indexOfFirst { api.episodeKey(it.id) == key }
+        if (index < 0) null else queue.getOrNull(index + 1)
+    }
+
+    fun playNextEpisode() {
+        val next = upNext.value ?: return
+        startEpisode(queueSeries ?: return, next)
     }
 
     // ---------- Globale Suche (über Live + Filme + Serien, ignoriert Kategorien) ----------
 
-    val searchChannels: State<List<Channel>> = derivedStateOf {
-        val query = searchQuery.value.trim()
-        if (query.isEmpty()) emptyList()
-        else allChannels.value
-            .filter { it.group == null || it.group !in hiddenGroups.value }
-            .filter { it.name.contains(query, ignoreCase = true) }
-            // Derselbe Sender steht oft in mehreren Gruppen — sonst doppelte LazyColumn-Keys.
-            .distinctBy { it.url }
-            .take(50)
+    /**
+     * Treffer, sortiert nach Nähe zum Suchbegriff. Berechnet wird abseits des Main-Threads und
+     * erst nach einer kurzen Tipp-Pause — sonst ruckelt die Eingabe bei großen Katalogen.
+     */
+    val searchHits = mutableStateOf(SearchHits())
+
+    private data class SearchInput(
+        val query: String,
+        val channels: List<Channel>,
+        val hiddenGroups: Set<String>,
+        val vod: List<VodItem>,
+        val hiddenVod: Set<String>,
+        val series: List<SeriesItem>,
+        val hiddenSeries: Set<String>
+    )
+
+    private suspend fun observeSearch() {
+        snapshotFlow {
+            SearchInput(
+                searchQuery.value.trim(), allChannels.value, hiddenGroups.value,
+                vodItems.value, hiddenVodCategories.value, seriesItems.value, hiddenSeriesCategories.value
+            )
+        }.collectLatest { input ->
+            if (input.query.isEmpty()) {
+                searchHits.value = SearchHits()
+                return@collectLatest
+            }
+            delay(SEARCH_DEBOUNCE_MS)
+            searchHits.value = withContext(Dispatchers.Default) {
+                SearchHits(
+                    query = input.query,
+                    // Derselbe Sender steht oft in mehreren Gruppen — sonst doppelte LazyColumn-Keys.
+                    channels = rankedMatches(input.channels.filter { it.group !in input.hiddenGroups }, input.query) { it.name }
+                        .distinctBy { it.url },
+                    vod = rankedMatches(input.vod.filter { it.categoryId !in input.hiddenVod }, input.query) { it.name },
+                    series = rankedMatches(input.series.filter { it.categoryId !in input.hiddenSeries }, input.query) { it.name }
+                )
+            }
+        }
     }
 
-    val searchVod: State<List<VodItem>> = derivedStateOf {
-        val query = searchQuery.value.trim()
-        if (query.isEmpty()) emptyList()
-        else vodItems.value
-            .filter { it.categoryId == null || it.categoryId !in hiddenVodCategories.value }
-            .filter { it.name.contains(query, ignoreCase = true) }.take(50)
+    /**
+     * Führt [block] auf dem IO-Thread aus. Wurde der Ladevorgang inzwischen abgebrochen (z. B.
+     * andere Playlist gewählt), endet er hier — statt sein Ergebnis noch einzutragen.
+     */
+    private suspend fun <T> onIo(block: suspend () -> T): Result<T> {
+        val result = runCatching { withContext(Dispatchers.IO) { block() } }
+        currentCoroutineContext().ensureActive()
+        return result
     }
 
-    val searchSeries: State<List<SeriesItem>> = derivedStateOf {
-        val query = searchQuery.value.trim()
-        if (query.isEmpty()) emptyList()
-        else seriesItems.value
-            .filter { it.categoryId == null || it.categoryId !in hiddenSeriesCategories.value }
-            .filter { it.name.contains(query, ignoreCase = true) }.take(50)
-    }
+    /** Alle bekannten Xtream-Zugänge (für die Umstellung älterer Schlüssel). */
+    private fun knownAccounts(): List<XtreamAccount> =
+        (playlists.value.mapNotNull { detectXtream(it.url) } + xtreamLinks.value.values).distinct()
+
+    private fun accountOf(playlistUrl: String): XtreamAccount? =
+        detectXtream(playlistUrl) ?: xtreamLinks.value[playlistUrl]
 
     init {
         // Persistierte Daten laden -> App startet ohne erneute Eingabe/Netzabruf.
@@ -438,7 +564,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             parentalPin.value = repository.parentalPinFlow.first()
             epgSources.value = repository.epgSourcesFlow.first()
             autoplayLast.value = repository.autoplayFlow.first()
-            resumePositions.value = repository.resumePositionsFlow.first()
+            dpadZap.value = repository.dpadZapFlow.first()
+            vodSort.value = CatalogSort.of(repository.vodSortFlow.first())
+            seriesSort.value = CatalogSort.of(repository.seriesSortFlow.first())
 
             var storedPlaylists = repository.playlistsFlow.first()
             // Migration: eine früher gespeicherte Einzel-URL in den Playlist-Manager übernehmen.
@@ -452,7 +580,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
             setupXtream(url.value, autoAddEpg = false)
 
-            val saved = repository.loadChannels()
+            val stored = repository.loadChannels()
+            val saved = withContext(Dispatchers.Default) { withStableKeys(stored, accountOf(url.value)) }
+            // Ältere Einträge auf Schlüssel ohne Zugangsdaten umstellen, bevor sie gelesen werden.
+            migrateKeys(saved)
+            resumePositions.value = repository.resumePositionsFlow.first()
             if (saved.isNotEmpty()) {
                 allChannels.value = saved
                 uiState.value = PlaylistUiState.Success
@@ -463,21 +595,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             startupDone.value = true
 
-            // EPG: erst aus dem Datei-Cache, nur bei veraltetem/fehlendem Cache neu laden.
-            val cached = repository.loadEpgCache(EPG_CACHE_MAX_AGE_MS)
+            // EPG: vorhandenen Stand sofort zeigen (auch einen älteren), bei Bedarf im Hintergrund
+            // neu laden.
+            val cached = repository.loadEpgCache()
             if (cached != null) {
-                setEpg(cached.first, cached.second)
+                setEpg(cached.programmes, cached.nameToId)
                 epgTick.value = System.currentTimeMillis()
-                epgUpdatedAt.value = repository.epgSavedAt()
-                epgInfo.value = "${cached.first.values.sumOf { it.size }} Sendungen im Cache"
-            } else if (saved.isNotEmpty()) {
-                refreshEpg()
+                epgUpdatedAt.value = cached.savedAt
+                epgInfo.value = "${cached.programmes.values.sumOf { it.size }} Sendungen gespeichert"
             }
+            val stale = cached == null || System.currentTimeMillis() - cached.savedAt > REFRESH_AFTER_MS
+            if (stale && saved.isNotEmpty()) refreshEpg()
+
+            // Aus einer Erinnerung geöffnet: deren Sender hat Vorrang vor dem Autostart.
+            if (openPendingChannel()) return@launch
 
             // Autostart: zuletzt gesehenen Sender direkt abspielen.
             if (autoplayLast.value && saved.isNotEmpty()) {
                 val last = repository.lastChannelFlow.first()
-                allChannels.value.find { it.url == last }?.let { selectChannel(it) }
+                allChannels.value.find { it.key == last }?.let { selectChannel(it) }
             }
         }
         // Favoriten laufend beobachten. Verschwindet die Favoriten-Pseudogruppe (kein
@@ -485,8 +621,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repository.favoritesFlow.collect { favs ->
                 favorites.value = favs
-                val hasLiveFavorites = allChannels.value.any { it.url in favs }
-                if (!hasLiveFavorites) {
+                if (favoriteChannels.value.isEmpty()) {
                     if (selectedGroup.value == FAVORITES_GROUP) selectedGroup.value = null
                     if (playerOverlayGroup.value == FAVORITES_GROUP) playerOverlayGroup.value = null
                 }
@@ -494,25 +629,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         // Home-Reihen laufend beobachten (zuletzt gesehen / weiter schauen).
         viewModelScope.launch {
-            repository.recentChannelsFlow.collect { recentChannelUrls.value = it }
+            repository.recentChannelsFlow.collect { recentChannelKeys.value = it }
         }
         viewModelScope.launch {
             repository.watchMetaFlow.collect { watchMeta.value = it }
         }
+        viewModelScope.launch {
+            repository.watchedFlow.collect { watched.value = it }
+        }
+        viewModelScope.launch {
+            repository.remindersFlow.collect { reminders.value = it }
+        }
+        viewModelScope.launch { observeSearch() }
         // Ausgeblendete Kategorien + Suchverlauf laufend beobachten.
         viewModelScope.launch {
             repository.hiddenGroupsFlow.collect { hiddenGroups.value = it }
         }
         viewModelScope.launch {
             repository.hiddenVodCategoriesFlow.collect { ids ->
-                hiddenVodCategories.value = ids
-                if (selectedVodCategory.value in ids) selectedVodCategory.value = null
+                hiddenVodStored.value = ids
+                if (selectedVodCategory.value in hiddenVodCategories.value) selectedVodCategory.value = null
             }
         }
         viewModelScope.launch {
             repository.hiddenSeriesCategoriesFlow.collect { ids ->
-                hiddenSeriesCategories.value = ids
-                if (selectedSeriesCategory.value in ids) selectedSeriesCategory.value = null
+                hiddenSeriesStored.value = ids
+                if (selectedSeriesCategory.value in hiddenSeriesCategories.value) selectedSeriesCategory.value = null
             }
         }
         viewModelScope.launch {
@@ -528,21 +670,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (true) {
                 epgTick.value = System.currentTimeMillis()
+                checkReminders()
                 delay(60_000)
             }
         }
     }
 
-    fun onUrlChange(value: String) {
-        url.value = value
+    private suspend fun migrateKeys(channels: List<Channel>) {
+        val derived = withContext(Dispatchers.Default) {
+            // Nur wenn die Sender auch wirklich so verschlüsselt wurden (siehe withStableKeys).
+            if (channels.any { it.key != it.url }) detectXtreamFromChannels(channels) else null
+        }
+        repository.migrateStreamKeys((knownAccounts() + listOfNotNull(derived)).distinct())
     }
 
     fun onSearchChange(value: String) {
+        val newSearch = searchQuery.value.isBlank()
         searchQuery.value = value
-        // Globale Suche braucht die Filme-/Serien-Kataloge — bei Bedarf nachladen.
+        // Globale Suche braucht die Filme-/Serien-Kataloge — bei Bedarf nachladen. Nach einem
+        // Fehler erst bei der nächsten Suche erneut, nicht bei jedem Tastendruck.
         if (value.isNotBlank() && xtream != null) {
-            if (vodItems.value.isEmpty()) loadVod()
-            if (seriesItems.value.isEmpty()) loadSeries()
+            if (vodItems.value.isEmpty() && (newSearch || vodState.value == ContentState.Idle)) loadVod()
+            if (seriesItems.value.isEmpty() && (newSearch || seriesState.value == ContentState.Idle)) loadSeries()
         }
     }
 
@@ -570,32 +719,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Film-Kategorien aus- ([hide] = true) bzw. einblenden. */
     fun setVodCategoriesHidden(ids: Collection<String>, hide: Boolean) {
         if (parentalLocked) return
-        val updated = if (hide) hiddenVodCategories.value + ids else hiddenVodCategories.value - ids.toSet()
-        hiddenVodCategories.value = updated
-        if (selectedVodCategory.value in updated) selectedVodCategory.value = null
+        val scoped = ids.map { categoryPrefix() + it }.toSet()
+        val updated = if (hide) hiddenVodStored.value + scoped else hiddenVodStored.value - scoped - ids.toSet()
+        hiddenVodStored.value = updated
+        if (selectedVodCategory.value in hiddenVodCategories.value) selectedVodCategory.value = null
         viewModelScope.launch { repository.saveHiddenVodCategories(updated) }
     }
 
     /** Serien-Kategorien aus- ([hide] = true) bzw. einblenden. */
     fun setSeriesCategoriesHidden(ids: Collection<String>, hide: Boolean) {
         if (parentalLocked) return
-        val updated = if (hide) hiddenSeriesCategories.value + ids else hiddenSeriesCategories.value - ids.toSet()
-        hiddenSeriesCategories.value = updated
-        if (selectedSeriesCategory.value in updated) selectedSeriesCategory.value = null
+        val scoped = ids.map { categoryPrefix() + it }.toSet()
+        val updated = if (hide) hiddenSeriesStored.value + scoped else hiddenSeriesStored.value - scoped - ids.toSet()
+        hiddenSeriesStored.value = updated
+        if (selectedSeriesCategory.value in hiddenSeriesCategories.value) selectedSeriesCategory.value = null
         viewModelScope.launch { repository.saveHiddenSeriesCategories(updated) }
     }
 
     /** Film-/Serien-Kataloge laden, falls noch nicht geschehen (für die Kategorie-Verwaltung). */
     fun ensureCatalogs() {
         if (xtream == null) return
-        if (vodItems.value.isEmpty()) loadVod()
-        if (seriesItems.value.isEmpty()) loadSeries()
+        ensureVod()
+        ensureSeries()
     }
 
     /** Kanäle einer Gruppe (für die Senderlisten-Overlay im Player, unabhängig vom globalen Filter). */
     fun channelsForGroup(group: String?): List<Channel> = when (group) {
-        null -> allChannels.value.filter { it.group == null || it.group !in hiddenGroups.value }
-        FAVORITES_GROUP -> allChannels.value.filter { it.url in favorites.value }
+        null -> {
+            val hidden = hiddenGroups.value
+            if (hidden.isEmpty()) allChannels.value else allChannels.value.filter { it.group !in hidden }
+        }
+        FAVORITES_GROUP -> favoriteChannels.value
         else -> allChannels.value.filter { it.group == group }
     }
 
@@ -635,6 +789,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { repository.saveTimeshift(enabled) }
     }
 
+    fun setDpadZap(enabled: Boolean) {
+        dpadZap.value = enabled
+        viewModelScope.launch { repository.saveDpadZap(enabled) }
+    }
+
+    /** Sortierung der Filme ändern (neu sortiert wird abseits des Main-Threads). */
+    fun setVodSort(sort: CatalogSort) {
+        vodSort.value = sort
+        vodFocusIndex = 0
+        vodScroll = 0 to 0
+        viewModelScope.launch {
+            repository.saveVodSort(sort.id)
+            vodItems.value = sortedVod(vodCatalog)
+        }
+    }
+
+    fun setSeriesSort(sort: CatalogSort) {
+        seriesSort.value = sort
+        seriesFocusIndex = 0
+        seriesScroll = 0 to 0
+        viewModelScope.launch {
+            repository.saveSeriesSort(sort.id)
+            seriesItems.value = sortedSeries(seriesCatalog)
+        }
+    }
+
+    private suspend fun sortedVod(items: List<VodItem>): List<VodItem> {
+        val sort = vodSort.value
+        return withContext(Dispatchers.Default) { sortedCatalog(items, sort, { it.name }, { it.added }, { it.rating }) }
+    }
+
+    private suspend fun sortedSeries(items: List<SeriesItem>): List<SeriesItem> {
+        val sort = seriesSort.value
+        return withContext(Dispatchers.Default) { sortedCatalog(items, sort, { it.name }, { it.added }, { it.rating }) }
+    }
+
     fun setAutoFrameRate(enabled: Boolean) {
         autoFrameRate.value = enabled
         viewModelScope.launch { repository.saveAutoFrameRate(enabled) }
@@ -669,11 +859,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 pendingGuideFocus.value = true
             }
             NavDestination.MOVIES -> {
-                if (vodItems.value.isEmpty()) loadVod()
+                ensureVod()
                 pendingVodFocus.value = true
             }
             NavDestination.SERIES -> {
-                if (seriesItems.value.isEmpty()) loadSeries()
+                ensureSeries()
                 pendingSeriesFocus.value = true
             }
             else -> Unit
@@ -681,16 +871,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun setupXtream(playlistUrl: String, autoAddEpg: Boolean) {
+        // Laufende Abrufe des bisherigen Anbieters gehören nicht mehr zu dieser Playlist.
+        listOf(vodJob, seriesJob, accountJob, archiveJob).forEach { it?.cancel() }
         val native = detectXtream(playlistUrl)
-        val account = native ?: xtreamLinks.value[playlistUrl]
-        xtream = account?.let { XtreamApi(it) }
+        val account = accountOf(playlistUrl)
+        xtream = account?.let { XtreamApi(it, openReader = Http::openReader) }
         xtreamAccount.value = account
         xtreamLinked.value = native == null && account != null
         xtreamAvailable.value = xtream != null
         accountInfo.value = null
         archiveDays.value = emptyMap()
-        archiveJob?.cancel()
+        accountInfoError.value = ""
         archiveJob = null
+        account?.let { viewModelScope.launch { repository.migrateProviderScope(providerHost(it.baseUrl)) } }
         // Archiv-Info (get_live_streams, oft mehrere MB) erst beim Öffnen des Tagesprogramms laden.
         if (xtream != null) refreshAccountInfo()
         // Ohne Xtream gibt es keine Filme/Serien-Bereiche mehr — ggf. dorthin navigierte Nutzer umleiten.
@@ -700,8 +893,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Anbieter-EPG automatisch als Quelle ergänzen: dessen Kanal-IDs matchen die Playlist exakt.
         if (autoAddEpg) {
             // Ohne eigenen Refresh: der Aufrufer (loadPlaylist) lädt das EPG direkt danach.
-            xtream?.epgUrl()?.let { epg -> if (epg !in epgSources.value) addEpgSource(epg, refresh = false) }
+            xtream?.epgUrl()?.let { addAutoEpgSource(playlistUrl, it) }
         }
+    }
+
+    /** Ergänzt eine EPG-Quelle, die zur Playlist gehört und mit ihr wieder entfernt wird. */
+    private fun addAutoEpgSource(playlistUrl: String, source: String) {
+        if (source in epgSources.value) return
+        addEpgSource(source, refresh = false)
+        viewModelScope.launch { repository.addAutoEpgSources(playlistUrl, listOf(source)) }
+    }
+
+    /**
+     * EPG-Adressen aus dem Kopf der M3U übernehmen (url-tvg). Eine, die der Nutzer wieder
+     * entfernt hat, kommt beim Neuladen nicht zurück.
+     */
+    private suspend fun addPlaylistEpg(playlistUrl: String, urls: List<String>) {
+        if (urls.isEmpty()) return
+        val known = repository.autoEpgSources(playlistUrl)
+        // Xtream-Anbieter nennen dort oft dieselbe xmltv.php, die schon als Quelle eingetragen ist.
+        val ownEpg = xtream?.epgUrl()
+        val added = urls.filter { source ->
+            source !in epgSources.value && source !in known &&
+                !(ownEpg != null && "/xmltv.php" in source && providerHost(source) == providerHost(ownEpg))
+        }
+        if (added.isEmpty()) return
+        added.forEach { addAutoEpgSource(playlistUrl, it) }
+        showMessage("Programmführer aus der Playlist übernommen.")
     }
 
     // ---------- M3U -> Xtream ----------
@@ -716,8 +934,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (detectXtream(playlistUrl) != null || playlistUrl in xtreamLinks.value ||
             playlistUrl in xtreamDismissed.value
         ) return
-        val candidate = detectXtreamFromChannels(channels) ?: return
         suggestionJob = viewModelScope.launch {
+            val candidate = withContext(Dispatchers.Default) { detectXtreamFromChannels(channels) } ?: return@launch
             val info = runCatching {
                 withContext(Dispatchers.IO) { XtreamApi(candidate).getAccountInfo() }
             }.getOrNull() ?: return@launch // kein Xtream-Server oder offline — nichts anbieten
@@ -752,7 +970,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .let { if (old == null) it + entry else it }
             .distinctBy { it.url }
         playlists.value = updated
-        viewModelScope.launch { repository.savePlaylists(updated) }
+        viewModelScope.launch {
+            repository.savePlaylists(updated)
+            repository.addAutoEpgSources(newUrl, repository.takeAutoEpgSources(suggestion.playlistUrl))
+        }
         selectPlaylist(entry)
     }
 
@@ -771,10 +992,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (playlistUrl !in xtreamLinks.value) return
         xtreamLinks.value = xtreamLinks.value - playlistUrl
         viewModelScope.launch { repository.saveXtreamLink(playlistUrl, null) }
-        vodItems.value = emptyList()
-        seriesItems.value = emptyList()
-        vodState.value = ContentState.Idle
-        seriesState.value = ContentState.Idle
+        clearCatalogs()
         setupXtream(playlistUrl, autoAddEpg = false)
         // Umwandlung wieder anbieten (in den Einstellungen, ohne Dialog).
         checkXtreamSuggestion(playlistUrl, allChannels.value, showDialog = false)
@@ -905,8 +1123,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Konto-Status beim Anbieter neu abfragen (Einstellungen). */
     fun refreshAccountInfo() {
         val api = xtream ?: return
-        viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.getAccountInfo() } }.fold(
+        accountJob?.cancel()
+        accountJob = viewModelScope.launch {
+            onIo { api.getAccountInfo() }.fold(
                 onSuccess = {
                     accountInfo.value = it
                     accountInfoError.value = ""
@@ -920,7 +1139,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val api = xtream ?: return
         if (archiveJob != null) return // einmal pro Playlist
         archiveJob = viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.getLiveArchiveDays() } }
+            onIo { api.getLiveArchiveDays() }
                 .onSuccess { archiveDays.value = it }
                 .onFailure { archiveJob = null } // beim nächsten Öffnen erneut versuchen
         }
@@ -949,46 +1168,113 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun loadVod() {
+    /** Kennung des gespeicherten Katalogs: Anbieter und Benutzer (Pakete unterscheiden sich je Konto). */
+    private fun catalogKey(): String? = xtreamAccount.value?.let { "${providerHost(it.baseUrl)}|${it.username}" }
+
+    private fun clearCatalogs() {
+        vodItems.value = emptyList()
+        seriesItems.value = emptyList()
+        vodCatalog = emptyList()
+        seriesCatalog = emptyList()
+        vodState.value = ContentState.Idle
+        seriesState.value = ContentState.Idle
+    }
+
+    /** Film-Katalog laden, falls er fehlt oder älter als 12 h ist. */
+    private fun ensureVod() {
+        if (vodItems.value.isEmpty() || System.currentTimeMillis() - vodLoadedAt > REFRESH_AFTER_MS) loadVod()
+    }
+
+    private suspend fun showVod(categories: Map<String, String>, items: List<VodItem>, loadedAt: Long) {
+        val sorted = sortedVod(items)
+        vodCatalog = items
+        vodLoadedAt = loadedAt
+        vodCategories.value = categories
+        vodItems.value = sorted
+        vodState.value = ContentState.Ready
+    }
+
+    /**
+     * Lädt den Film-Katalog: zuerst den gespeicherten Stand (sofort sichtbar), dann — wenn er
+     * veraltet ist oder [force] gesetzt ist — neu vom Anbieter.
+     */
+    private fun loadVod(force: Boolean = false) {
         val api = xtream ?: return
         if (vodJob?.isActive == true) return
-        vodState.value = ContentState.Loading
+        val catalogKey = catalogKey() ?: return
+        if (force || vodItems.value.isEmpty()) vodState.value = ContentState.Loading
         vodJob = viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { api.getVodCategories() to api.getVodStreams() }
-            }.fold(
+            if (!force && vodItems.value.isEmpty()) {
+                val cached = repository.loadVodCatalog(catalogKey)
+                if (cached != null && cached.items.isNotEmpty()) {
+                    showVod(cached.categories, cached.items, cached.savedAt)
+                    if (System.currentTimeMillis() - cached.savedAt <= REFRESH_AFTER_MS) return@launch
+                }
+            }
+            onIo { api.getVodCategories() to api.getVodStreams() }.fold(
                 onSuccess = { (categories, items) ->
-                    vodCategories.value = categories
-                    vodItems.value = items
-                    vodState.value = ContentState.Ready
+                    showVod(categories, items, System.currentTimeMillis())
+                    repository.saveVodCatalog(catalogKey, categories, items)
                 },
                 onFailure = {
                     val message = "Filme konnten nicht geladen werden: ${it.message}"
-                    vodState.value = ContentState.Error(message)
-                    // Beim Aktualisieren bleibt der alte Katalog sichtbar — Fehler trotzdem melden.
-                    if (vodItems.value.isNotEmpty()) showMessage(message)
+                    if (vodItems.value.isEmpty()) {
+                        vodState.value = ContentState.Error(message)
+                    } else {
+                        // Der bisherige Katalog bleibt sichtbar — nur auf eigenen Wunsch melden.
+                        vodState.value = ContentState.Ready
+                        if (force) showMessage(message)
+                    }
                 }
             )
         }
     }
 
-    private fun loadSeries() {
+    /** Serien-Katalog laden, falls er fehlt oder älter als 12 h ist. */
+    private fun ensureSeries() {
+        if (seriesItems.value.isEmpty() || System.currentTimeMillis() - seriesLoadedAt > REFRESH_AFTER_MS) loadSeries()
+    }
+
+    private suspend fun showSeries(categories: Map<String, String>, items: List<SeriesItem>, loadedAt: Long) {
+        val sorted = sortedSeries(items)
+        seriesCatalog = items
+        seriesLoadedAt = loadedAt
+        seriesCategories.value = categories
+        seriesItems.value = sorted
+        seriesState.value = ContentState.Ready
+    }
+
+    /**
+     * Lädt den Serien-Katalog: zuerst den gespeicherten Stand (sofort sichtbar), dann — wenn er
+     * veraltet ist oder [force] gesetzt ist — neu vom Anbieter.
+     */
+    private fun loadSeries(force: Boolean = false) {
         val api = xtream ?: return
         if (seriesJob?.isActive == true) return
-        seriesState.value = ContentState.Loading
+        val catalogKey = catalogKey() ?: return
+        if (force || seriesItems.value.isEmpty()) seriesState.value = ContentState.Loading
         seriesJob = viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { api.getSeriesCategories() to api.getSeries() }
-            }.fold(
+            if (!force && seriesItems.value.isEmpty()) {
+                val cached = repository.loadSeriesCatalog(catalogKey)
+                if (cached != null && cached.items.isNotEmpty()) {
+                    showSeries(cached.categories, cached.items, cached.savedAt)
+                    if (System.currentTimeMillis() - cached.savedAt <= REFRESH_AFTER_MS) return@launch
+                }
+            }
+            onIo { api.getSeriesCategories() to api.getSeries() }.fold(
                 onSuccess = { (categories, items) ->
-                    seriesCategories.value = categories
-                    seriesItems.value = items
-                    seriesState.value = ContentState.Ready
+                    showSeries(categories, items, System.currentTimeMillis())
+                    repository.saveSeriesCatalog(catalogKey, categories, items)
                 },
                 onFailure = {
                     val message = "Serien konnten nicht geladen werden: ${it.message}"
-                    seriesState.value = ContentState.Error(message)
-                    if (seriesItems.value.isNotEmpty()) showMessage(message)
+                    if (seriesItems.value.isEmpty()) {
+                        seriesState.value = ContentState.Error(message)
+                    } else {
+                        // Der bisherige Katalog bleibt sichtbar — nur auf eigenen Wunsch melden.
+                        seriesState.value = ContentState.Ready
+                        if (force) showMessage(message)
+                    }
                 }
             )
         }
@@ -1001,10 +1287,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Pull-to-Refresh (Handy): Film-Katalog neu vom Anbieter laden. */
-    fun refreshMovies() = loadVod()
+    fun refreshMovies() = loadVod(force = true)
 
     /** Pull-to-Refresh (Handy): Serien-Katalog neu vom Anbieter laden. */
-    fun refreshSeries() = loadSeries()
+    fun refreshSeries() = loadSeries(force = true)
 
     fun selectVodCategory(categoryId: String?) {
         selectedVodCategory.value = categoryId
@@ -1091,18 +1377,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun playVod(item: VodItem) {
         val api = xtream ?: return
         val streamUrl = api.vodStreamUrl(item)
-        playingMedia.value = PlayingMedia(streamUrl, item.name, isLive = false)
+        val key = api.vodKey(item.id)
+        playingMedia.value = PlayingMedia(streamUrl, item.name, isLive = false, key = key)
         // Titel/Poster für die "Weiter schauen"-Reihe merken.
-        viewModelScope.launch { repository.saveWatchMeta(streamUrl, item.name, item.icon) }
+        viewModelScope.launch { repository.saveWatchMeta(key, streamUrl, item.name, item.icon) }
     }
 
     fun playEpisode(episode: SeriesEpisode) {
+        val series = selectedSeries.value ?: return
+        episodeQueue.value = seriesEpisodes.value
+        startEpisode(SeriesRef(series.id, series.name, series.cover), episode)
+    }
+
+    private fun startEpisode(series: SeriesRef, episode: SeriesEpisode) {
         val api = xtream ?: return
-        val seriesName = selectedSeries.value?.name ?: ""
-        val title = "%s S%02dE%02d – %s".format(seriesName, episode.season, episode.episode, episode.title)
+        queueSeries = series
+        val title = "${series.name} ${episodeCode(episode)} – ${episode.title}"
         val streamUrl = api.episodeStreamUrl(episode)
-        playingMedia.value = PlayingMedia(streamUrl, title, isLive = false)
-        viewModelScope.launch { repository.saveWatchMeta(streamUrl, title, selectedSeries.value?.cover) }
+        val key = api.episodeKey(episode.id)
+        playingMedia.value = PlayingMedia(streamUrl, title, isLive = false, key = key)
+        viewModelScope.launch { repository.saveWatchMeta(key, streamUrl, title, series.cover, series.id) }
     }
 
     fun stopPlayback() {
@@ -1115,36 +1409,59 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (selectedVod.value == null && selectedSeries.value == null) restoreContentFocus()
     }
 
-    fun saveResume(url: String, positionMs: Long, durationMs: Long = 0L) {
+    /** Position merken; am Ende angekommen gilt der Titel stattdessen als gesehen. */
+    fun saveResume(key: String, positionMs: Long, durationMs: Long = 0L) {
+        val finished = isFinished(positionMs, durationMs)
+        val position = if (finished) 0L else positionMs
         resumePositions.value = resumePositions.value.toMutableMap().apply {
-            if (positionMs > 0) put(url, positionMs) else remove(url)
+            if (position > 0) put(key, position) else remove(key)
         }
         // Gesamtdauer wird mit nachgetragen — erst der Player kennt sie (für den Fortschrittsbalken).
-        viewModelScope.launch { repository.saveProgress(url, positionMs, durationMs) }
+        // Catch-up-Sendungen (Schlüssel = Adresse) bekommen keinen Gesehen-Haken.
+        viewModelScope.launch { repository.saveProgress(key, position, durationMs, finished && "://" !in key) }
     }
 
-    fun resumeFor(url: String): Long = resumePositions.value[url] ?: 0L
+    fun resumeFor(key: String): Long = resumePositions.value[key] ?: 0L
 
-    fun vodUrl(item: VodItem): String? = xtream?.vodStreamUrl(item)
+    fun vodKey(item: VodItem): String? = xtream?.vodKey(item.id)
 
-    fun episodeUrl(episode: SeriesEpisode): String? = xtream?.episodeStreamUrl(episode)
+    fun episodeKey(episode: SeriesEpisode): String? = xtream?.episodeKey(episode.id)
+
+    /** Gesehen-Haken eines Films bzw. einer Episode setzen/entfernen. */
+    fun toggleWatched(key: String) {
+        val nowWatched = key !in watched.value
+        viewModelScope.launch { repository.setWatched(key, nowWatched) }
+        if (nowWatched && resumeFor(key) > 0) saveResume(key, 0)
+        showMessage(if (nowWatched) "Als gesehen markiert" else "Markierung „gesehen“ entfernt")
+    }
 
     /** Sleep-Timer durchschalten: Aus -> 30 -> 60 -> 90 -> Aus. */
     fun cycleSleepTimer() {
-        val next = when (sleepTimerMinutes.value) {
-            null -> 30
-            30 -> 60
-            60 -> 90
-            else -> null
-        }
-        sleepTimerMinutes.value = next
-        sleepJob?.cancel()
-        sleepJob = next?.let { minutes ->
-            viewModelScope.launch {
-                delay(minutes * 60_000L)
-                sleepJob = null
-                stopPlayback()
+        startSleepTimer(
+            when (sleepTimerMinutes.value) {
+                null -> 30
+                30 -> 60
+                60 -> 90
+                else -> null
             }
+        )
+    }
+
+    /** Aus der Vorwarnung heraus: weitere 30 Minuten. */
+    fun extendSleepTimer() = startSleepTimer(30)
+
+    private fun startSleepTimer(minutes: Int?) {
+        cancelSleepTimer()
+        sleepTimerMinutes.value = minutes ?: return
+        sleepJob = viewModelScope.launch {
+            delay(minutes * 60_000L - SLEEP_WARNING_SECONDS * 1000L)
+            // Letzte Minute: im Player herunterzählen, mit der Möglichkeit zu verlängern.
+            for (seconds in SLEEP_WARNING_SECONDS downTo 1) {
+                sleepWarningSeconds.value = seconds
+                delay(1_000)
+            }
+            sleepJob = null
+            stopPlayback()
         }
     }
 
@@ -1152,6 +1469,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         sleepJob?.cancel()
         sleepJob = null
         sleepTimerMinutes.value = null
+        sleepWarningSeconds.value = null
     }
 
     // ---------- Playlist-Manager ----------
@@ -1173,7 +1491,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun removePlaylist(entry: PlaylistEntry) {
         val updated = playlists.value - entry
         playlists.value = updated
-        viewModelScope.launch { repository.savePlaylists(updated) }
+        val account = accountOf(entry.url)
+        xtreamLinks.value = xtreamLinks.value - entry.url
+        viewModelScope.launch {
+            repository.savePlaylists(updated)
+            repository.saveXtreamLink(entry.url, null)
+            // Die mit der Playlist gekommenen EPG-Quellen (samt Zugangsdaten) ebenfalls entfernen,
+            // sofern keine andere Playlist sie braucht.
+            val stillUsed = updated.mapNotNull { other -> accountOf(other.url)?.let { XtreamApi(it).epgUrl() } }.toSet()
+            val orphans = repository.takeAutoEpgSources(entry.url) + setOfNotNull(account?.let { XtreamApi(it).epgUrl() })
+            (orphans - stillUsed).filter { it in epgSources.value }.forEach(::removeEpgSource)
+        }
         // Aktive Playlist entfernt: auf die nächste umschalten bzw. die Senderliste leeren —
         // sonst blieben ihre Sender stehen und die URL zeigte auf eine gelöschte Playlist.
         if (entry.url == url.value) {
@@ -1182,8 +1510,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 selectPlaylist(next)
             } else {
                 stopPlayback()
+                playlistJob?.cancel()
+                epgJob?.cancel()
                 url.value = ""
                 loadedUrl = null
+                clearCatalogs()
                 allChannels.value = emptyList()
                 selectedGroup.value = null
                 uiState.value = PlaylistUiState.Idle
@@ -1238,16 +1569,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         epgJob?.cancel()
         val job = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { EpgFetcher.fetch(channels, sources) }
-            setEpg(result.programmes, result.nameToId)
+            val oldProgrammes = epgData
+            val oldNames = epgNameToId
+            val merged = withContext(Dispatchers.Default) {
+                EpgFetcher.merge(channels, oldProgrammes, oldNames, result)
+            }
+            if (merged == null) {
+                // Keine Quelle erreichbar: den bisherigen Stand (samt Zeitstempel) behalten.
+                if (notify) {
+                    showMessage(
+                        "Programm konnte nicht aktualisiert werden (${result.failedSources} Quelle(n) nicht erreichbar)" +
+                            if (oldProgrammes.isNotEmpty()) " – der bisherige Stand bleibt." else "."
+                    )
+                }
+                return@launch
+            }
+            // Beschreibungen nicht im Speicher halten — sie werden bei Bedarf aus der Datenbank gelesen.
+            val slim = withContext(Dispatchers.Default) {
+                merged.programmes.mapValues { (_, list) ->
+                    if (list.none { it.description != null }) list else list.map { it.copy(description = null) }
+                }
+            }
+            setEpg(slim, merged.nameToId)
             epgTick.value = System.currentTimeMillis()
             epgUpdatedAt.value = System.currentTimeMillis()
-            repository.saveEpgCache(result.programmes, result.nameToId)
 
-            val programmeCount = result.programmes.values.sumOf { it.size }
+            val programmeCount = slim.values.sumOf { it.size }
             // Statistik: Wie viele Kanäle der Playlist haben jetzt EPG-Daten?
-            val matchedCount = channels.count { channel ->
-                channel.tvgId?.lowercase() in result.programmes ||
-                    result.nameToId.containsKey(normalizeChannelName(channel.name))
+            val matchedCount = withContext(Dispatchers.Default) {
+                channels.count { channel ->
+                    channel.tvgId?.lowercase() in slim ||
+                        merged.nameToId.containsKey(normalizeChannelName(channel.name))
+                }
             }
 
             epgInfo.value = buildString {
@@ -1255,6 +1608,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (result.failedSources > 0) append(" · ${result.failedSources} Quelle(n) fehlgeschlagen")
             }
             if (notify) showMessage("EPG geladen: ${epgInfo.value}.")
+            repository.saveEpgCache(merged.programmes, merged.nameToId, merged.keptIds)
         }
         epgJob = job
         // Ladeanzeige endet mit dem jüngsten Abruf (ein abgebrochener älterer setzt sie nicht zurück).
@@ -1326,6 +1680,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             uiState.value = PlaylistUiState.Error("Bitte zuerst eine M3U-URL eingeben.")
             return
         }
+        // Ein noch laufender Abruf (evtl. einer anderen Playlist) darf diesen nicht überschreiben.
+        playlistJob?.cancel()
         uiState.value = PlaylistUiState.Loading
         // Lokale Playlist (Tvheadend, NAS …): ab Android 17 erst nach Heimnetz-Berechtigung laden.
         requestLocalNetworkIfNeeded(listOf(target)) { fetchPlaylist(target) }
@@ -1335,15 +1691,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var loadedUrl: String? = null
 
     private fun fetchPlaylist(target: String) {
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    // GZIP-Playlists transparent entpacken (erkannt an den Magic-Bytes).
-                    Http.maybeGunzip(Http.openStream(target)).use { M3uParser().parse(it) }
-                }
+        // Während der Berechtigungsabfrage könnte schon eine andere Playlist gewählt worden sein.
+        if (target != url.value.trim()) return
+        playlistJob?.cancel()
+        playlistJob = viewModelScope.launch {
+            val account = accountOf(target)
+            val result = onIo {
+                // GZIP-Playlists transparent entpacken (erkannt an den Magic-Bytes).
+                val playlist = Http.maybeGunzip(Http.openStream(target)).use { M3uParser().parsePlaylist(it) }
+                playlist.copy(channels = withStableKeys(playlist.channels, account))
             }
             result.fold(
-                onSuccess = { channels ->
+                onSuccess = { playlist ->
+                    val channels = playlist.channels
                     if (channels.isEmpty()) {
                         uiState.value = PlaylistUiState.Error("Keine Kanäle in der Playlist gefunden.")
                     } else {
@@ -1369,16 +1729,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             seriesScroll = 0 to 0
                             pendingListFocus.value = true
                             // Filme/Serien der alten Playlist verwerfen; Xtream neu erkennen.
-                            vodItems.value = emptyList()
-                            seriesItems.value = emptyList()
-                            vodState.value = ContentState.Idle
-                            seriesState.value = ContentState.Idle
+                            clearCatalogs()
                             selectedVodCategory.value = null
                             selectedSeriesCategory.value = null
                             setupXtream(target, autoAddEpg = true)
                         }
                         repository.saveUrl(target)
                         repository.saveChannels(channels)
+                        migrateKeys(channels)
+                        addPlaylistEpg(target, playlist.epgUrls)
                         refreshEpg()
                         checkXtreamSuggestion(target, channels)
                         // Streams/EPG im Heimnetz (Playlist selbst evtl. aus dem Internet).
@@ -1407,15 +1766,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         selectedChannel.value?.takeIf { it.url != channel.url }?.let { previousChannel = it }
         selectedChannel.value = channel
         viewModelScope.launch {
-            repository.saveLastChannel(channel.url)
-            repository.addRecentChannel(channel.url)
+            repository.saveLastChannel(channel.key)
+            repository.addRecentChannel(channel.key)
         }
     }
 
-    /** Sender zu einer festen Nummer (Position unter "Alle", 1-basiert); null = gibt es nicht. */
-    fun channelForNumber(number: Int): Channel? = channelsForGroup(null).getOrNull(number - 1)
+    /** Sender zu einer festen Nummer (siehe [channelNumberIndex]); null = gibt es nicht. */
+    fun channelForNumber(number: Int): Channel? = channelsByNumber.value[number]
 
-    /** Direktwahl per Zifferntasten: feste Nummer = Position unter "Alle" (1-basiert). */
+    /** Direktwahl per Zifferntasten. */
     fun jumpToChannelNumber(number: Int): Boolean {
         val channel = channelForNumber(number) ?: return false
         startChannel(channel)
@@ -1427,10 +1786,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         previousChannel?.let(::startChannel)
     }
 
-    fun deselectChannel() {
-        stopPlayback()
-    }
-
     /** Zappt vom aktuellen Sender aus um [delta] weiter (+1 = nächster, -1 = vorheriger). */
     fun zapChannel(delta: Int) {
         if (playingMedia.value != null) return // kein Zapping in VOD/Serien
@@ -1439,7 +1794,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         startChannel(next)
     }
 
-    fun toggleFavorite(channel: Channel) = toggleFavoriteKey(channel.url, channel.name)
+    fun toggleFavorite(channel: Channel) = toggleFavoriteKey(channel.key, channel.name)
 
     /** Favorit umschalten und mit "Rückgängig" bestätigen (Langdruck gibt sonst keine Rückmeldung). */
     private fun toggleFavoriteKey(key: String, title: String) {
@@ -1458,9 +1813,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- Favoriten für Filme/Serien (gleicher Favoriten-Speicher, eigene Keys) ----------
 
-    fun vodFavKey(item: VodItem): String = vodUrl(item) ?: "vod:${item.id}"
+    fun vodFavKey(item: VodItem): String = xtream?.vodKey(item.id) ?: "vod:${item.id}"
 
-    fun seriesFavKey(item: SeriesItem): String = "series:${item.id}"
+    fun seriesFavKey(item: SeriesItem): String = xtream?.seriesKey(item.id) ?: "series:${item.id}"
 
     fun toggleVodFavorite(item: VodItem) = toggleFavoriteKey(vodFavKey(item), item.name)
 
@@ -1481,6 +1836,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun programmesFor(channel: Channel): List<EpgProgramme> {
         val id = epgIdFor(channel) ?: return emptyList()
         return epgData[id] ?: emptyList()
+    }
+
+    /** Beschreibung einer Sendung (aus der Datenbank nachgeladen); null = keine vorhanden. */
+    suspend fun descriptionOf(programme: EpgProgramme): String? = repository.programmeDescription(programme)
+
+    // ---------- Erinnerungen ----------
+
+    fun hasReminder(channel: Channel, programme: EpgProgramme): Boolean =
+        reminders.value.any { it.channelKey == channel.key && it.startMs == programme.startMs }
+
+    /** Erinnerung an eine kommende Sendung setzen bzw. wieder löschen. */
+    fun toggleReminder(channel: Channel, programme: EpgProgramme, isTv: Boolean) {
+        val reminder = Reminder(channel.key, channel.name, programme.title, programme.startMs)
+        val context = getApplication<Application>()
+        if (hasReminder(channel, programme)) {
+            viewModelScope.launch { repository.updateReminders { list -> list.filter { it.id != reminder.id } } }
+            ReminderWorker.cancel(context, reminder)
+            showMessage("Erinnerung an „${programme.title}“ gelöscht")
+            return
+        }
+        viewModelScope.launch {
+            repository.updateReminders { list -> list.filter { it.id != reminder.id } + reminder }
+            ReminderWorker.schedule(context, reminder)
+        }
+        if (isTv) {
+            // Android TV und Fire TV blenden Benachrichtigungen nicht ein — dort nur in der App.
+            showMessage("Erinnerung gesetzt – erscheint um ${clockLabel(programme.startMs)}, wenn ZekIPTV geöffnet ist")
+        } else {
+            notificationPermissionRequest.value = ReminderWorker.needsPermission(context)
+            showMessage("Erinnerung an „${programme.title}“ gesetzt")
+        }
+    }
+
+    /** Fällige Erinnerung in der App anzeigen (im Hintergrund übernimmt der [ReminderWorker]). */
+    fun checkReminders() {
+        if (!ReminderWorker.appVisible || dueReminder.value != null) return
+        val now = System.currentTimeMillis()
+        val due = reminders.value.filter { it.startMs - ReminderWorker.LEAD_MS <= now }.sortedBy { it.startMs }
+        if (due.isEmpty()) return
+        val current = due.lastOrNull { now < it.startMs + ReminderWorker.EXPIRY_MS }
+        dueReminder.value = current
+        // Angezeigte und abgelaufene austragen; weitere fällige folgen beim nächsten Durchlauf.
+        val done = due.filter { it == current || now >= it.startMs + ReminderWorker.EXPIRY_MS }
+        done.forEach { ReminderWorker.cancel(getApplication(), it) }
+        val ids = done.map { it.id }.toSet()
+        viewModelScope.launch { repository.updateReminders { list -> list.filter { it.id !in ids } } }
+    }
+
+    /** Schaltet auf den Sender einer Erinnerung um (Dialog oder Benachrichtigung). */
+    fun openChannelByKey(key: String) {
+        pendingChannelKey = key
+        if (startupDone.value) openPendingChannel()
+    }
+
+    private fun openPendingChannel(): Boolean {
+        val key = pendingChannelKey ?: return false
+        pendingChannelKey = null
+        val channel = allChannels.value.firstOrNull { it.key == key }
+        if (channel == null || hiddenByParental(channel)) {
+            showMessage("Der Sender ist in der aktuellen Playlist nicht vorhanden.")
+            return false
+        }
+        playingMedia.value = null
+        selectChannel(channel, channelsForGroup(null))
+        return true
     }
 
     // ---------- Backup ----------
@@ -1512,9 +1932,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     timeshift.value = repository.timeshiftFlow.first()
                     epgSources.value = repository.epgSourcesFlow.first()
                     autoplayLast.value = repository.autoplayFlow.first()
+                    dpadZap.value = repository.dpadZapFlow.first()
+                    vodSort.value = CatalogSort.of(repository.vodSortFlow.first())
+                    seriesSort.value = CatalogSort.of(repository.seriesSortFlow.first())
                     playlists.value = repository.playlistsFlow.first()
                     xtreamLinks.value = repository.xtreamLinksFlow.first()
                     xtreamDismissed.value = repository.xtreamDismissedFlow.first()
+                    // Sicherungen älterer Versionen enthalten noch Schlüssel mit Zugangsdaten.
+                    repository.migrateStreamKeys(knownAccounts())
+                    accountOf(url.value)?.let { repository.migrateProviderScope(providerHost(it.baseUrl)) }
+                    resumePositions.value = repository.resumePositionsFlow.first()
                     loadedUrl = null // importierte Playlist komplett neu aufbauen
                     showMessage("Backup „$it“ importiert — Playlist wird geladen…")
                     if (url.value.isNotBlank()) loadPlaylist()
@@ -1529,7 +1956,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
         const val FAVORITES_GROUP = "★ Favoriten"
         const val FAV_CATEGORY = "__favoriten__" // Pseudo-Kategorie für Filme/Serien
-        private const val EPG_CACHE_MAX_AGE_MS = 12L * 60 * 60 * 1000 // 12 h
+        private const val REFRESH_AFTER_MS = 12L * 60 * 60 * 1000 // EPG und Kataloge neu laden nach 12 h
+        private const val SEARCH_DEBOUNCE_MS = 250L
+        private const val SLEEP_WARNING_SECONDS = 60
+        private val EPISODE_SUFFIX = Regex(" S\\d+E\\d+ – .*$")
         private val EMPTY_EPG = EpgNowNext(null, null, null)
     }
 }

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -182,7 +181,7 @@ fun HomeScreen(
                 recentChannels.forEachIndexed { index, channel ->
                     ChannelRow(
                         channel = channel,
-                        isFavorite = channel.url in favorites,
+                        isFavorite = channel.key in favorites,
                         epg = mainViewModel.epgFor(channel),
                         showGroup = true,
                         modifier = if (index == 0 && continueWatching.isEmpty() && favoriteChannels.isEmpty()) {

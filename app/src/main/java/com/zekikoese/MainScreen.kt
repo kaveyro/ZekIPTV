@@ -8,15 +8,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -49,7 +49,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -114,6 +113,7 @@ fun MainScreen(mainViewModel: MainViewModel = viewModel()) {
     val favorites by mainViewModel.favorites
 
     var actionsChannel by remember { mutableStateOf<Channel?>(null) }
+    var detailProgramme by remember { mutableStateOf<Pair<Channel, EpgProgramme>?>(null) }
     val isTvUi = LocalIsTv.current
 
     // Erststart ohne Playlist: Assistent statt leerer Oberfläche.
@@ -199,7 +199,7 @@ fun MainScreen(mainViewModel: MainViewModel = viewModel()) {
     if (dialogChannel != null) {
         ChannelActionsDialog(
             channel = dialogChannel,
-            isFavorite = dialogChannel.url in favorites,
+            isFavorite = dialogChannel.key in favorites,
             hasEpg = mainViewModel.programmesFor(dialogChannel).isNotEmpty(),
             onShowEpg = {
                 actionsChannel = null
@@ -256,7 +256,21 @@ fun MainScreen(mainViewModel: MainViewModel = viewModel()) {
             programmes = mainViewModel.programmesFor(channel),
             catchupFrom = mainViewModel.catchupFrom(channel),
             onPlayCatchup = { programme -> mainViewModel.playCatchup(channel, programme) },
+            onShowDetails = { programme -> detailProgramme = channel to programme },
             onDismiss = { mainViewModel.closeEpg() }
+        )
+    }
+    detailProgramme?.let { (channel, programme) ->
+        ProgrammeDialog(
+            mainViewModel = mainViewModel,
+            channel = channel,
+            programme = programme,
+            onTune = {
+                mainViewModel.closeEpg()
+                mainViewModel.selectChannel(channel, mainViewModel.channelsForGroup(null))
+            },
+            onShowDay = null,
+            onDismiss = { detailProgramme = null }
         )
     }
 }
@@ -408,15 +422,18 @@ fun EmptyState(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SearchResults(
     mainViewModel: MainViewModel,
     onChannelLongPress: (Channel) -> Unit
 ) {
-    val channels by mainViewModel.searchChannels
-    val vod by mainViewModel.searchVod
-    val series by mainViewModel.searchSeries
+    val hits by mainViewModel.searchHits
+    val channels = hits.channels
+    val vod = hits.vod
+    val series = hits.series
+    val watched by mainViewModel.watched
+    val catalogsLoading = mainViewModel.vodState.value == ContentState.Loading ||
+        mainViewModel.seriesState.value == ContentState.Loading
     val favorites by mainViewModel.favorites
     val query by mainViewModel.searchQuery
     val isTv = LocalIsTv.current
@@ -460,6 +477,15 @@ private fun SearchResults(
         if (key == mainViewModel.searchFocusKey) Modifier.focusRequester(resultFocus) else Modifier
 
     if (channels.isEmpty() && vod.isEmpty() && series.isEmpty()) {
+        // Solange noch gesucht oder geladen wird, nicht voreilig „Keine Treffer“ melden.
+        if (hits.query != query.trim() || catalogsLoading) {
+            EmptyState(
+                icon = Icons.Filled.Search,
+                title = "Suche läuft…",
+                subtitle = if (catalogsLoading) "Filme und Serien werden noch geladen." else ""
+            )
+            return
+        }
         EmptyState(
             icon = Icons.Filled.Search,
             title = "Keine Treffer",
@@ -468,90 +494,116 @@ private fun SearchResults(
         return
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        if (channels.isNotEmpty()) {
-            item { SearchSectionTitle("Sender (${channels.size})") }
-            items(channels, key = { "c" + it.url + it.name }) { channel ->
-                val key = "c" + channel.url
-                ChannelRow(
-                    channel = channel,
-                    isFavorite = channel.url in favorites,
-                    epg = mainViewModel.epgFor(channel),
-                    modifier = focusTarget(key),
-                    onClick = {
-                        mainViewModel.searchFocusKey = key
-                        mainViewModel.recordSearchQuery()
-                        // Aus der Suche heraus wird in der vollständigen Liste gezappt.
-                        mainViewModel.selectChannel(channel, mainViewModel.channelsForGroup(null))
-                    },
-                    onLongClick = { onChannelLongPress(channel) },
-                    onMore = { onChannelLongPress(channel) }
-                )
-            }
-        }
-        if (vod.isNotEmpty()) {
-            item { SearchSectionTitle("Filme (${vod.size})") }
-            item {
-                FlowRow(
-                    maxItemsInEachRow = 5,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    vod.forEach { item ->
-                        val key = "v" + item.id
-                        PosterCard(
-                            title = item.name,
-                            icon = item.icon,
-                            isFavorite = mainViewModel.vodFavKey(item) in favorites,
-                            modifier = Modifier.width(160.dp).then(focusTarget(key)),
-                            onClick = {
-                                mainViewModel.searchFocusKey = key
-                                mainViewModel.recordSearchQuery()
-                                mainViewModel.openVod(item)
-                            },
-                            onLongClick = { mainViewModel.toggleVodFavorite(item) },
-                            onFocusChange = { focused ->
-                                if (focused) mainViewModel.focusedBackdrop.value = item.icon
-                            }
-                        )
-                    }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val columns = (maxWidth / 168.dp).toInt().coerceIn(2, 8)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (channels.isNotEmpty()) {
+                item { SearchSectionTitle("Sender (${channels.size})") }
+                items(channels, key = { "c" + it.url + it.name }) { channel ->
+                    val key = "c" + channel.url
+                    ChannelRow(
+                        channel = channel,
+                        isFavorite = channel.key in favorites,
+                        epg = mainViewModel.epgFor(channel),
+                        modifier = focusTarget(key),
+                        onClick = {
+                            mainViewModel.searchFocusKey = key
+                            mainViewModel.recordSearchQuery()
+                            // Aus der Suche heraus wird in der vollständigen Liste gezappt.
+                            mainViewModel.selectChannel(channel, mainViewModel.channelsForGroup(null))
+                        },
+                        onLongClick = { onChannelLongPress(channel) },
+                        onMore = { onChannelLongPress(channel) }
+                    )
                 }
             }
-        }
-        if (series.isNotEmpty()) {
-            item { SearchSectionTitle("Serien (${series.size})") }
-            item {
-                FlowRow(
-                    maxItemsInEachRow = 5,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    series.forEach { item ->
-                        val key = "s" + item.id
-                        PosterCard(
-                            title = item.name,
-                            icon = item.cover,
-                            isFavorite = mainViewModel.seriesFavKey(item) in favorites,
-                            modifier = Modifier.width(160.dp).then(focusTarget(key)),
-                            onClick = {
-                                mainViewModel.searchFocusKey = key
-                                mainViewModel.recordSearchQuery()
-                                mainViewModel.openSeries(item)
-                            },
-                            onLongClick = { mainViewModel.toggleSeriesFavorite(item) },
-                            onFocusChange = { focused ->
-                                if (focused) mainViewModel.focusedBackdrop.value = item.cover
-                            }
-                        )
-                    }
+            if (vod.isNotEmpty()) {
+                item { SearchSectionTitle("Filme (${vod.size})") }
+                posterRows(vod, columns, keyOf = { "v" + it.id }) { item, key, cell ->
+                    PosterCard(
+                        title = item.name,
+                        icon = item.icon,
+                        isFavorite = mainViewModel.vodFavKey(item) in favorites,
+                        isWatched = mainViewModel.vodKey(item) in watched,
+                        modifier = cell.then(focusTarget(key)),
+                        onClick = {
+                            mainViewModel.searchFocusKey = key
+                            mainViewModel.recordSearchQuery()
+                            mainViewModel.openVod(item)
+                        },
+                        onLongClick = { mainViewModel.toggleVodFavorite(item) },
+                        onFocusChange = { focused ->
+                            if (focused) mainViewModel.focusedBackdrop.value = item.icon
+                        }
+                    )
                 }
             }
+            if (series.isNotEmpty()) {
+                item { SearchSectionTitle("Serien (${series.size})") }
+                posterRows(series, columns, keyOf = { "s" + it.id }) { item, key, cell ->
+                    PosterCard(
+                        title = item.name,
+                        icon = item.cover,
+                        isFavorite = mainViewModel.seriesFavKey(item) in favorites,
+                        modifier = cell.then(focusTarget(key)),
+                        onClick = {
+                            mainViewModel.searchFocusKey = key
+                            mainViewModel.recordSearchQuery()
+                            mainViewModel.openSeries(item)
+                        },
+                        onLongClick = { mainViewModel.toggleSeriesFavorite(item) },
+                        onFocusChange = { focused ->
+                            if (focused) mainViewModel.focusedBackdrop.value = item.cover
+                        }
+                    )
+                }
+            }
+            item { Spacer(Modifier.height(32.dp)) }
         }
-        item { Spacer(Modifier.height(32.dp)) }
+    }
+}
+
+/** Poster-Treffer zeilenweise als Listeneinträge — so bleiben auch tausende Treffer flüssig. */
+private fun <T> LazyListScope.posterRows(
+    items: List<T>,
+    columns: Int,
+    keyOf: (T) -> String,
+    card: @Composable (item: T, key: String, cell: Modifier) -> Unit
+) {
+    items(items.chunked(columns), key = { row -> "row" + keyOf(row.first()) }) { row ->
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            row.forEach { card(it, keyOf(it), Modifier.weight(1f)) }
+            repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+        }
+    }
+}
+
+/** Überschrift eines Katalogs mit Sortier-Auswahl daneben. */
+@Composable
+private fun CatalogTitle(title: String, sort: CatalogSort, onSort: (CatalogSort) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.weight(1f)) { ScreenTitle(title) }
+        TvButton(
+            text = "Sortierung: ${sort.label}",
+            onClick = { choosing = true },
+            modifier = Modifier.padding(bottom = 16.dp),
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    }
+    if (choosing) {
+        CategoryPickerDialog(
+            entries = CatalogSort.entries.map { CategoryEntry(it.id, it.label, null) },
+            selectedKey = sort.id,
+            onSelect = { onSort(CatalogSort.of(it.orEmpty())) },
+            onDismiss = { choosing = false },
+            title = "Sortierung"
+        )
     }
 }
 
@@ -567,7 +619,7 @@ private fun LiveScreen(
     val allCount by mainViewModel.unhiddenChannelCount
     val selectedGroup by mainViewModel.selectedGroup
     val favorites by mainViewModel.favorites
-    val lastWatchedUrl by mainViewModel.lastWatchedUrl
+    val lastWatchedKey by mainViewModel.lastWatchedKey
     val hasChannels = channels.isNotEmpty() || groups.isNotEmpty()
 
     val isTv = LocalIsTv.current
@@ -747,10 +799,10 @@ private fun LiveScreen(
                                     itemsIndexed(channels, key = { index, _ -> channelKeys[index] }) { index, channel ->
                                         ChannelRow(
                                             channel = channel,
-                                            isFavorite = channel.url in favorites,
+                                            isFavorite = channel.key in favorites,
                                             epg = mainViewModel.epgFor(channel),
                                             showGroup = selectedGroup == null,
-                                            isCurrent = channel.url == lastWatchedUrl,
+                                            isCurrent = channel.key == lastWatchedKey,
                                             number = mainViewModel.channelNumberOf(channel),
                                             modifier = if (index == targetFocusIndex) {
                                                 Modifier.focusRequester(listFocusRequester)
@@ -794,6 +846,16 @@ private fun VodContent(mainViewModel: MainViewModel) {
     DisposableEffect(gridState) {
         onDispose { mainViewModel.vodScroll = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
     }
+    // Neue Sortierung: wieder oben beginnen.
+    val sort by mainViewModel.vodSort
+    val watched by mainViewModel.watched
+    var shownSort by remember { mutableStateOf(sort) }
+    LaunchedEffect(vod) {
+        if (sort != shownSort) {
+            shownSort = sort
+            gridState.scrollToItem(0)
+        }
+    }
     val gridFocusRequester = remember { FocusRequester() }
     val pendingFocus by mainViewModel.pendingVodFocus
     val targetIndex = mainViewModel.vodFocusIndex.coerceIn(0, maxOf(0, vod.lastIndex))
@@ -831,7 +893,7 @@ private fun VodContent(mainViewModel: MainViewModel) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 32.dp, top = 24.dp, bottom = 24.dp)) {
-        ScreenTitle("Filme")
+        CatalogTitle("Filme", sort) { mainViewModel.setVodSort(it) }
 
         if (!isTv && categories.isNotEmpty()) {
             PhoneCategoryPicker(
@@ -888,6 +950,7 @@ private fun VodContent(mainViewModel: MainViewModel) {
                                     title = item.name,
                                     icon = item.icon,
                                     isFavorite = mainViewModel.vodFavKey(item) in favorites,
+                                    isWatched = mainViewModel.vodKey(item) in watched,
                                     modifier = if (index == targetIndex) {
                                         Modifier.focusRequester(gridFocusRequester)
                                     } else Modifier,
@@ -931,6 +994,15 @@ private fun SeriesContent(mainViewModel: MainViewModel) {
     DisposableEffect(gridState) {
         onDispose { mainViewModel.seriesScroll = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
     }
+    // Neue Sortierung: wieder oben beginnen.
+    val sort by mainViewModel.seriesSort
+    var shownSort by remember { mutableStateOf(sort) }
+    LaunchedEffect(series) {
+        if (sort != shownSort) {
+            shownSort = sort
+            gridState.scrollToItem(0)
+        }
+    }
     val gridFocusRequester = remember { FocusRequester() }
     val pendingFocus by mainViewModel.pendingSeriesFocus
     val targetIndex = mainViewModel.seriesFocusIndex.coerceIn(0, maxOf(0, series.lastIndex))
@@ -968,7 +1040,7 @@ private fun SeriesContent(mainViewModel: MainViewModel) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 32.dp, top = 24.dp, bottom = 24.dp)) {
-        ScreenTitle("Serien")
+        CatalogTitle("Serien", sort) { mainViewModel.setSeriesSort(it) }
 
         if (!isTv && categories.isNotEmpty()) {
             PhoneCategoryPicker(
@@ -1119,6 +1191,7 @@ private fun PosterCard(
     icon: String?,
     isFavorite: Boolean,
     modifier: Modifier = Modifier,
+    isWatched: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onFocusChange: ((Boolean) -> Unit)? = null
@@ -1153,6 +1226,19 @@ private fun PosterCard(
                     contentDescription = "Favorit",
                     tint = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(22.dp)
+                )
+            }
+            if (isWatched) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "Gesehen",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(11.dp))
+                        .padding(3.dp)
                 )
             }
         }

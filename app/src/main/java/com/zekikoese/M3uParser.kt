@@ -2,13 +2,20 @@ package com.zekikoese
 
 import java.io.InputStream
 
+/** Geparste Playlist: Sender und die im Kopf genannten EPG-Adressen (url-tvg / x-tvg-url). */
+data class M3uPlaylist(val channels: List<Channel>, val epgUrls: List<String>)
+
 class M3uParser {
 
     // tvg-logo="...", group-title="...", tvg-name="..." usw. aus der #EXTINF-Zeile ziehen.
     private val attrRegex = Regex("""([a-zA-Z0-9-]+)="([^"]*)"""")
 
-    fun parse(inputStream: InputStream): List<Channel> {
+    fun parse(inputStream: InputStream): List<Channel> = parsePlaylist(inputStream).channels
+
+    fun parsePlaylist(inputStream: InputStream): M3uPlaylist {
         val channels = mutableListOf<Channel>()
+        val epgUrls = LinkedHashSet<String>()
+        var pendingNumber: Int? = null
         var pendingName: String? = null
         var pendingLogo: String? = null
         var pendingGroup: String? = null
@@ -37,9 +44,19 @@ class M3uParser {
                     pendingLogo = attrs["tvg-logo"]?.ifEmpty { null }
                     pendingGroup = attrs["group-title"]?.ifEmpty { null }
                     pendingTvgId = attrs["tvg-id"]?.ifEmpty { null }
+                    pendingNumber = attrs["tvg-chno"]?.trim()?.toIntOrNull()?.takeIf { it in 1..9999 }
                     // User-Agent als Attribut: "http-user-agent" (VLC-Stil) oder "user-agent" (Xtream-Panels).
                     (attrs["http-user-agent"] ?: attrs["user-agent"])?.ifEmpty { null }?.let { pendingUserAgent = it }
                     attrs["http-referrer"]?.ifEmpty { null }?.let { pendingReferrer = it }
+                }
+
+                // Kopfzeile (evtl. mit BOM): EPG-Adressen, mehrere durch Komma getrennt.
+                line.removePrefix("\uFEFF").startsWith("#EXTM3U", ignoreCase = true) -> {
+                    attrRegex.findAll(line)
+                        .filter { it.groupValues[1].lowercase() in EPG_ATTRIBUTES }
+                        .flatMap { it.groupValues[2].split(',') }
+                        .map { it.trim() }
+                        .filterTo(epgUrls) { it.startsWith("http://", true) || it.startsWith("https://", true) }
                 }
 
                 line.startsWith("#EXTGRP:", ignoreCase = true) -> {
@@ -72,7 +89,8 @@ class M3uParser {
                                 group = pendingGroup ?: pendingExtGroup,
                                 tvgId = pendingTvgId,
                                 userAgent = pendingUserAgent,
-                                referrer = pendingReferrer
+                                referrer = pendingReferrer,
+                                number = pendingNumber
                             )
                         )
                     }
@@ -83,10 +101,15 @@ class M3uParser {
                     pendingExtGroup = null
                     pendingUserAgent = null
                     pendingReferrer = null
+                    pendingNumber = null
                 }
             }
         }
 
-        return channels
+        return M3uPlaylist(channels, epgUrls.toList())
+    }
+
+    private companion object {
+        val EPG_ATTRIBUTES = setOf("url-tvg", "x-tvg-url", "tvg-url")
     }
 }

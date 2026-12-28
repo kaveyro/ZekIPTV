@@ -11,9 +11,11 @@ A modern Android IPTV player built with Kotlin and Jetpack Compose, optimized fo
   from an Xtream server are detected and can be linked or converted
 - **Timeshift**: Pause and rewind live TV (local recording, up to 30 min) — uses a single
   connection, so it also works with accounts limited to one stream
-- **XMLTV EPG Integration**: Electronic Program Guide support for channel scheduling
+- **XMLTV EPG Integration**: Electronic Program Guide support for channel scheduling; guide
+  addresses in the playlist header (`url-tvg`) are picked up automatically
 - **TV-Guide**: EPG grid (channels × timeline) with D-pad navigation, swipe on phones and
-  catch-up straight from the grid
+  catch-up straight from the grid; programme descriptions and reminders
+- **Series**: Seasons, watched marks and automatic next episode
 - **First-start assistant**: M3U, Xtream login or backup import instead of an empty start screen
 - **HLS Streaming**: Full support for HLS streams (.m3u8) via Media3/ExoPlayer
 - **Player**: Aspect ratio modes, numeric channel input, audio/subtitle tracks, sleep timer,
@@ -135,6 +137,14 @@ It bundles the [Jellyfin Media3 FFmpeg decoder](https://github.com/jellyfin/jell
 
 ## Version History
 
+- **1.11.0**: Live streams reconnect when the server closes them, live connection is released in
+  the background, failed EPG downloads no longer wipe the guide, last guide shown instantly at
+  start; favourites, history and positions survive new Xtream credentials; stored movie/series
+  catalog, faster search without a result limit, EPG address and channel numbers from the
+  playlist, series with seasons / watched marks / automatic next episode, movie seeking with
+  left/right on TV, optional zapping with up/down, guide with descriptions, reminders and a 20:15
+  button, sorting of movies/series, touch gestures in the player, sleep timer warning, backup
+  includes positions and rejects foreign files, parental lock also covers favourites
 - **1.10.1**: UI/UX pass — scroll position kept in movie/series grids and search after the
   detail page, Back on Home no longer exits immediately (TV: focus to the rail, phone: press
   twice), Back in the player hides the controls first, pull-to-refresh keeps the category,

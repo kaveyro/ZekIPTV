@@ -1,16 +1,22 @@
 package com.zekikoese
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +59,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -86,11 +95,12 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.zekikoese.ui.LocalInPictureInPicture
 import com.zekikoese.ui.LocalIsTv
-import com.zekikoese.ui.tvFocusFrame
 import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -98,6 +108,15 @@ import java.util.Locale
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val DEFAULT_USER_AGENT = "IPTV/1.2 (Android TV)"
 private const val MAX_NUMBER_DIGITS = 4
+
+/** Erst nach so langer störungsfreier Wiedergabe zählen Verbindungsabbrüche wieder von vorn. */
+private const val STABLE_PLAYBACK_MS = 10_000L
+
+/** Bedenkzeit am Ende einer Episode, bevor die nächste startet. */
+private const val NEXT_EPISODE_SECONDS = 10
+
+/** Handy: Wischen über die ganze Bildbreite spult so weit. */
+private const val SWIPE_SEEK_RANGE_MS = 180_000L
 
 /** Ziffer einer Zahlentaste (Fernbedienung oder Nummernblock), sonst null. */
 private fun digitOf(keyCode: Int): Int? = when (keyCode) {
@@ -138,6 +157,11 @@ fun VideoPlayer(
     onZap: ((Int) -> Unit)?,
     onSwapLast: (() -> Unit)?,
     onCycleSleep: () -> Unit,
+    sleepWarningSeconds: Int?,
+    onExtendSleep: () -> Unit,
+    dpadZap: Boolean,
+    nextEpisode: SeriesEpisode?,
+    onPlayNext: () -> Unit,
     onSaveResume: (String, Long, Long) -> Unit
 ) {
     val context = LocalContext.current
@@ -147,6 +171,11 @@ fun VideoPlayer(
     val currentMedia by rememberUpdatedState(media)
     val currentOnSaveResume by rememberUpdatedState(onSaveResume)
     val currentOnJumpToNumber by rememberUpdatedState(onJumpToNumber)
+    val currentOnBack by rememberUpdatedState(onBack)
+    val currentNextEpisode by rememberUpdatedState(nextEpisode)
+    val currentSleepWarning by rememberUpdatedState(sleepWarningSeconds)
+    val currentOnExtendSleep by rememberUpdatedState(onExtendSleep)
+    val currentDpadZap by rememberUpdatedState(dpadZap)
     val inPip = LocalInPictureInPicture.current
 
     var showMenu by remember { mutableStateOf(false) }
@@ -166,6 +195,16 @@ fun VideoPlayer(
     // Auto-Reconnect: Live-Streams reißen gern ab; mit Backoff neu verbinden.
     var reconnectAttempt by remember { mutableStateOf(0) }
     var reconnectTrigger by remember { mutableStateOf(0) }
+    // Abbrüche in Folge (die Anzeige oben endet schon mit dem ersten Bild) und Beginn der
+    // laufenden Wiedergabe.
+    var failures by remember { mutableStateOf(0) }
+    var playingSince by remember { mutableStateOf(0L) }
+    // Episode zu Ende: Sekunden bis zur nächsten (null = keine Ankündigung).
+    val nextCountdown = remember { mutableStateOf<Int?>(null) }
+    // TV: Links/Rechts spult in Filmen — Zielposition, bis sie angesprungen ist.
+    val seekTarget = remember { mutableStateOf<Long?>(null) }
+    // Handy: Anzeige zur laufenden Wischgeste (Lautstärke, Helligkeit, Position).
+    val gestureHint = remember { mutableStateOf<String?>(null) }
     var playerError by remember { mutableStateOf<String?>(null) }
     // Timeshift: aktueller Rekorder + Abstand zum Live-Bild (ms) für Badge und Menü.
     val recorder = remember { mutableStateOf<TimeshiftRecorder?>(null) }
@@ -229,20 +268,45 @@ fun VideoPlayer(
                 // 4xx (Zugang verweigert, nicht gefunden …) wird durch Wiederholen nicht besser —
                 // sofort melden statt ~30 s Reconnect-Versuche abzuwarten (außer Timeout/Rate-Limit).
                 val permanent = httpStatus != null && httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429
-                if (!permanent && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
-                    reconnectAttempt++
-                    reconnectTrigger++
-                } else {
+                if (permanent || !scheduleReconnect()) {
                     reconnectAttempt = 0
                     playerError = playbackErrorMessage(error.errorCode, httpStatus, error.errorCodeName)
                 }
+            }
+
+            /** Neuen Versuch einplanen; false, wenn schon zu viele in Folge gescheitert sind. */
+            private fun scheduleReconnect(): Boolean {
+                if (playingSince > 0 && SystemClock.elapsedRealtime() - playingSince > STABLE_PLAYBACK_MS) failures = 0
+                playingSince = 0
+                if (failures >= MAX_RECONNECT_ATTEMPTS) return false
+                failures++
+                reconnectAttempt = failures
+                reconnectTrigger++
+                return true
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     reconnectAttempt = 0
                     playerError = null
+                    if (playingSince == 0L) playingSince = SystemClock.elapsedRealtime()
+                } else if (playbackState == Player.STATE_ENDED) {
+                    onEnded()
                 }
+            }
+
+            private fun onEnded() {
+                if (currentMedia.isLive) {
+                    // Ein Live-Sender „endet“ nicht: Der Server hat die Verbindung regulär
+                    // geschlossen — ohne neuen Versuch bliebe das letzte Bild stehen.
+                    if (!scheduleReconnect()) {
+                        reconnectAttempt = 0
+                        playerError = "Der Sender überträgt derzeit nicht."
+                    }
+                    return
+                }
+                saveVodPosition(exoPlayer, currentMedia, currentOnSaveResume)
+                if (currentNextEpisode != null) nextCountdown.value = NEXT_EPISODE_SECONDS else currentOnBack()
             }
 
             // Bildschirm nur anlassen, solange wirklich abgespielt (bzw. gepuffert) wird — nicht
@@ -259,7 +323,12 @@ fun VideoPlayer(
     // Verbindungsabbruch: mit wachsendem Abstand neu verbinden (2s, 4s, 6s, ...).
     LaunchedEffect(reconnectTrigger) {
         if (reconnectTrigger > 0) {
-            delay(2_000L * reconnectAttempt)
+            delay(2_000L * failures)
+            // Timeshift: die beendete Aufnahme lässt sich nicht fortsetzen — neu einschalten.
+            if (recorder.value != null && exoPlayer.playbackState == Player.STATE_ENDED) {
+                retuneKey++
+                return@LaunchedEffect
+            }
             // Live: an den aktuellen Live-Rand springen — nach längerem Abbruch liegt die alte
             // Position sonst außerhalb des HLS-Fensters (BehindLiveWindowException).
             if (currentMedia.isLive) exoPlayer.seekToDefaultPosition()
@@ -271,6 +340,10 @@ fun VideoPlayer(
     // Kanal-/Medienwechsel ohne Player-Neuaufbau; VOD an gespeicherter Position fortsetzen.
     LaunchedEffect(media.url, timeshiftEnabled, retuneKey) {
         reconnectAttempt = 0
+        reconnectTrigger = 0 // geplanten Versuch für den bisherigen Sender verwerfen
+        playingSince = 0
+        nextCountdown.value = null
+        seekTarget.value = null
         playerError = null
         recorder.value?.stop()
         recorder.value = null
@@ -332,6 +405,25 @@ fun VideoPlayer(
         }
     }
 
+    // Neuer Sender: Abbrüche des vorigen zählen nicht mehr.
+    LaunchedEffect(media.url) { failures = 0 }
+
+    // Ende einer Episode: herunterzählen, dann die nächste starten.
+    LaunchedEffect(nextCountdown.value) {
+        val seconds = nextCountdown.value ?: return@LaunchedEffect
+        delay(1_000)
+        if (seconds > 1) nextCountdown.value = seconds - 1 else onPlayNext()
+    }
+
+    // Spulen per Links/Rechts: erst springen, wenn die Taste kurz ruht (nicht bei jedem Schritt puffern).
+    LaunchedEffect(seekTarget.value) {
+        val target = seekTarget.value ?: return@LaunchedEffect
+        delay(450)
+        exoPlayer.seekTo(target)
+        delay(800)
+        seekTarget.value = null
+    }
+
     // Zurück: erst Direktwahl verwerfen, dann (TV) die Steuerleiste ausblenden, dann verlassen.
     BackHandler {
         val controlsVisible = playerViewRef?.isControllerFullyVisible == true
@@ -358,6 +450,12 @@ fun VideoPlayer(
             controller?.hide(WindowInsetsCompat.Type.systemBars())
             onDispose {
                 controller?.show(WindowInsetsCompat.Type.systemBars())
+                // Per Wischgeste geänderte Helligkeit gilt nur im Player.
+                activity?.window?.let { window ->
+                    window.attributes = window.attributes.apply {
+                        screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    }
+                }
                 activity?.requestedOrientation =
                     previousOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
@@ -379,26 +477,36 @@ fun VideoPlayer(
         }
     }
 
-    // HOME/Standby: Wiedergabe pausieren; bei Rückkehr fortsetzen. Ressourcen freigeben.
+    // HOME/Standby: Filme pausieren, Live-Verbindung trennen; bei Rückkehr fortsetzen.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         // Nur fortsetzen, wenn vor dem Verlassen auch abgespielt wurde (nicht nach manueller Pause).
         var resumeOnStart = true
+        var disconnected = false
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     resumeOnStart = exoPlayer.playWhenReady
                     exoPlayer.pause()
-                    // Keine endlose Hintergrund-Aufnahme: Timeshift stoppen, beim Zurückkehren neu starten.
-                    if (recorder.value != null) {
+                    reconnectTrigger = 0
+                    if (currentMedia.isLive) {
+                        // Verbindung freigeben: Viele Konten erlauben nur eine, sie wäre sonst für
+                        // andere Geräte belegt. Auch keine endlose Timeshift-Aufnahme im Hintergrund.
                         recorder.value?.stop()
                         recorder.value = null
                         exoPlayer.stop()
+                        disconnected = true
+                    } else {
+                        saveVodPosition(exoPlayer, currentMedia, currentOnSaveResume)
                     }
                 }
                 Lifecycle.Event.ON_START -> {
-                    if (timeshiftActive && recorder.value == null) retuneKey++
-                    else if (resumeOnStart) exoPlayer.play()
+                    if (disconnected) {
+                        disconnected = false
+                        if (resumeOnStart || timeshiftActive) retuneKey++
+                    } else if (resumeOnStart && exoPlayer.playbackState != Player.STATE_ENDED) {
+                        exoPlayer.play()
+                    }
                 }
                 else -> Unit
             }
@@ -473,14 +581,61 @@ fun VideoPlayer(
 
     val retryFocus = remember { FocusRequester() }
 
+    val nextFocus = remember { FocusRequester() }
+
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isTv || inPip) Modifier else Modifier.pointerInput(Unit) {
+                        playerGestures(context, exoPlayer, { controllerVisible.value }, gestureHint)
+                    }
+                ),
             factory = { ctx ->
                 // dispatchKeyEvent abfangen: DPAD hoch/runter zappt (nur Live, solange die
                 // Transportleiste nicht sichtbar ist), MENÜ öffnet das Wiedergabe-Menü.
                 object : PlayerView(ctx) {
+                    // Taste, deren Loslassen noch zu einer bereits behandelten Aktion gehört.
+                    private var swallowUp = 0
+
                     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                        if (event.action == KeyEvent.ACTION_UP && event.keyCode == swallowUp) {
+                            swallowUp = 0
+                            return true
+                        }
+                        // Vorwarnung des Sleep-Timers: OK verlängert.
+                        if (currentSleepWarning != null && event.action == KeyEvent.ACTION_DOWN &&
+                            (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER)
+                        ) {
+                            swallowUp = event.keyCode
+                            currentOnExtendSleep()
+                            return true
+                        }
+                        val bare = !isControllerFullyVisible && !showChannelList.value
+                        // Filme/Serien: LINKS/RECHTS spult direkt, ohne erst die Steuerleiste zu öffnen.
+                        val left = event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                        if ((left || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) && bare && !currentMedia.isLive &&
+                            exoPlayer.isCurrentMediaItemSeekable && exoPlayer.duration > 0
+                        ) {
+                            // Gehaltene Taste: nur jede vierte Wiederholung (~5 Schritte pro Sekunde).
+                            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount % 4 == 0) {
+                                val base = seekTarget.value ?: exoPlayer.currentPosition
+                                seekTarget.value = (base + seekStepMs(!left, event.repeatCount))
+                                    .coerceIn(0L, (exoPlayer.duration - 1_000).coerceAtLeast(0L))
+                            }
+                            return true
+                        }
+                        // Wahlweise (Einstellungen): HOCH/RUNTER schaltet bei Live-TV um.
+                        val zap = currentOnZap
+                        if (currentDpadZap && zap != null && bare &&
+                            (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN)
+                        ) {
+                            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                                zap(if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) +1 else -1)
+                            }
+                            return true
+                        }
                         // NUR die MENÜ-Taste (und ggf. physische Kanaltasten) abfangen.
                         // ALLE DPAD-Tasten gehen bewusst an die Standard-Steuerleiste, damit
                         // OK = Pause/Steuerleiste, Pfeile = navigieren usw. zuverlässig bleiben.
@@ -557,7 +712,9 @@ fun VideoPlayer(
                             controllerVisible.value = visibility == android.view.View.VISIBLE
                             // Nicht den Fokus an sich reißen, solange das Senderlisten-Overlay
                             // offen ist — sonst verliert dessen Liste die D-Pad-Steuerung.
-                            if (visibility != android.view.View.VISIBLE && !showChannelList.value) {
+                            if (visibility != android.view.View.VISIBLE && !showChannelList.value &&
+                                nextCountdown.value == null
+                            ) {
                                 requestFocus()
                             }
                         }
@@ -634,6 +791,99 @@ fun VideoPlayer(
                     maxLines = 1,
                     modifier = Modifier.widthIn(max = 360.dp)
                 )
+            }
+        }
+
+        // Spulen (TV) bzw. Wischgeste (Handy): Zielposition, Lautstärke, Helligkeit.
+        val hint = seekTarget.value?.let { "${positionLabel(it)} / ${positionLabel(exoPlayer.duration.coerceAtLeast(0L))}" }
+            ?: gestureHint.value
+        if (hint != null && !inPip) {
+            Text(
+                text = hint,
+                color = Color.White,
+                style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+            )
+        }
+
+        // Sleep-Timer: letzte Minute ankündigen statt kommentarlos abzuschalten.
+        if (sleepWarningSeconds != null && !inPip) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (controllerVisible.value) 120.dp else 40.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.8f))
+                    .padding(horizontal = 24.dp, vertical = 14.dp)
+            ) {
+                Text(
+                    text = "Sleep-Timer: Wiedergabe endet in $sleepWarningSeconds s",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (isTv) {
+                    Text(
+                        text = "OK = 30 min verlängern",
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                } else {
+                    TvButton(text = "30 min verlängern", onClick = onExtendSleep)
+                }
+            }
+        }
+
+        // Ende einer Episode: nächste Folge ankündigen.
+        val countdown = nextCountdown.value
+        LaunchedEffect(countdown != null) {
+            if (countdown == null || !isTv) return@LaunchedEffect
+            repeat(10) {
+                awaitFrame()
+                if (runCatching { nextFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+            }
+        }
+        if (countdown != null && nextEpisode != null && !inPip) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(32.dp)
+                    .widthIn(max = 460.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.85f))
+                    .padding(24.dp)
+            ) {
+                Text(
+                    text = "Nächste Folge in $countdown s",
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "${episodeCode(nextEpisode)} · ${nextEpisode.title}",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 2
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvButton(
+                        text = "Jetzt abspielen",
+                        onClick = onPlayNext,
+                        modifier = Modifier.focusRequester(nextFocus)
+                    )
+                    TvButton(
+                        text = "Beenden",
+                        onClick = onBack,
+                        containerColor = Color.White.copy(alpha = 0.15f),
+                        contentColor = Color.White
+                    )
+                }
             }
         }
 
@@ -788,6 +1038,7 @@ fun VideoPlayer(
                             onClick = {
                                 playerError = null
                                 reconnectAttempt = 0
+                                failures = 0
                                 retuneKey++
                             },
                             modifier = Modifier.focusRequester(retryFocus)
@@ -900,6 +1151,12 @@ fun VideoPlayer(
                 onZap = currentOnZap,
                 onSwapLast = currentOnSwapLast,
                 onCycleSleep = onCycleSleep,
+                nextEpisode = nextEpisode,
+                onPlayNext = {
+                    // Position der laufenden Folge sichern, bevor das Medium wechselt.
+                    saveVodPosition(exoPlayer, currentMedia, currentOnSaveResume)
+                    onPlayNext()
+                },
                 onDismiss = {
                     showMenu = false
                     // Fokus zurück zur PlayerView, damit MENÜ/Steuerleiste weiter reagieren.
@@ -910,13 +1167,77 @@ fun VideoPlayer(
     }
 }
 
-/** Position eines VOD-Titels sichern; kurz vor dem Ende zurücksetzen ("fertig gesehen"). */
+/**
+ * Handy-Gesten auf dem Bild: links senkrecht = Helligkeit, rechts senkrecht = Lautstärke,
+ * waagerecht = Spulen (Filme/Serien). Antippen bleibt der PlayerView überlassen.
+ */
+private suspend fun PointerInputScope.playerGestures(
+    context: Context,
+    player: ExoPlayer,
+    controlsVisible: () -> Boolean,
+    hint: androidx.compose.runtime.MutableState<String?>
+) {
+    val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val window = (context as? Activity)?.window
+    val edge = 48.dp.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val start = down.position
+        // Ränder gehören den Systemgesten, der untere Bereich ggf. der Zeitleiste.
+        val bottom = if (controlsVisible()) size.height * 0.6f else size.height - edge
+        if (start.y < edge || start.y > bottom || start.x < edge || start.x > size.width - edge) return@awaitEachGesture
+
+        val maxVolume = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val startVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val startBrightness = window?.attributes?.screenBrightness?.takeIf { it >= 0f }
+            ?: (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
+        val startPosition = player.currentPosition
+        val seekable = player.isCurrentMediaItemSeekable && !player.isCurrentMediaItemLive && player.duration > 0
+        var vertical: Boolean? = null
+        var target: Long? = null
+        try {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (event.changes.size > 1 || change == null || !change.pressed) break
+                val dx = change.position.x - start.x
+                val dy = change.position.y - start.y
+                if (vertical == null) {
+                    if (maxOf(abs(dx), abs(dy)) < viewConfiguration.touchSlop * 1.5f) continue
+                    vertical = abs(dy) > abs(dx)
+                    if (vertical == false && !seekable) break
+                }
+                change.consume()
+                val up = -dy / size.height
+                when {
+                    vertical == false -> {
+                        target = (startPosition + (dx / size.width * SWIPE_SEEK_RANGE_MS).toLong()).coerceIn(0L, player.duration)
+                        hint.value = "${positionLabel(target)} / ${positionLabel(player.duration)}"
+                    }
+                    start.x < size.width / 2 -> {
+                        val value = (startBrightness + up).coerceIn(0.02f, 1f)
+                        window?.let { it.attributes = it.attributes.apply { screenBrightness = value } }
+                        hint.value = "Helligkeit ${(value * 100).roundToInt()} %"
+                    }
+                    else -> {
+                        val value = (startVolume + up * maxVolume).roundToInt().coerceIn(0, maxVolume)
+                        // „Nicht stören“ kann das Ändern der Lautstärke verbieten.
+                        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0) }
+                        hint.value = "Lautstärke ${value * 100 / maxVolume.coerceAtLeast(1)} %"
+                    }
+                }
+            }
+            target?.let(player::seekTo)
+        } finally {
+            hint.value = null
+        }
+    }
+}
+
+/** Position eines Films/einer Episode melden (kurz vor dem Ende gilt der Titel als gesehen). */
 private fun saveVodPosition(player: ExoPlayer, media: PlayingMedia, save: (String, Long, Long) -> Unit) {
     if (media.isLive) return
-    val duration = player.duration
-    val position = player.currentPosition
-    val effective = if (duration > 0 && position > duration - 60_000) 0L else position
-    save(media.url, effective, if (duration > 0) duration else 0L)
+    save(media.key, player.currentPosition, player.duration.coerceAtLeast(0L))
 }
 
 /** Wiedergabe-Menü (MENÜ-Taste): Tonspur-Auswahl und Sleep-Timer, D-Pad-bedienbar. */
@@ -932,6 +1253,8 @@ private fun PlayerMenuDialog(
     onZap: ((Int) -> Unit)?,
     onSwapLast: (() -> Unit)?,
     onCycleSleep: () -> Unit,
+    nextEpisode: SeriesEpisode?,
+    onPlayNext: () -> Unit,
     onDismiss: () -> Unit
 ) {
     // Ton- und Untertitelspuren beim Öffnen einlesen.
@@ -974,6 +1297,14 @@ private fun PlayerMenuDialog(
                 }
                 if (isTv && onSwapLast != null) {
                     MenuRow(label = "Zuletzt gesehener Sender", onClick = { onSwapLast(); onDismiss() })
+                }
+
+                if (nextEpisode != null) {
+                    MenuRow(
+                        label = "Nächste Folge: ${episodeCode(nextEpisode)}",
+                        iconRes = R.drawable.ic_fast_forward,
+                        onClick = { onPlayNext(); onDismiss() }
+                    )
                 }
 
                 MenuRow(

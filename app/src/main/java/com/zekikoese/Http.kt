@@ -78,6 +78,9 @@ object Http {
     /** Maskiert Zugangsdaten in URLs (username=/password=) — für Logausgaben. */
     fun redact(url: String): String = url.replace(CREDENTIAL_PARAM, "$1***")
 
+    /** Öffnet eine URL als Text-Strom (für große JSON-Kataloge, ohne alles in den Speicher zu laden). */
+    fun openReader(url: String): java.io.Reader = openStream(url).bufferedReader()
+
     /** Lädt eine URL vollständig als Text (für JSON-API-Antworten). */
     fun readText(url: String): String = openStream(url).use { it.readBytes().decodeToString() }
 }

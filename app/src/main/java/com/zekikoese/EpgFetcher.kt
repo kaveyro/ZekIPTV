@@ -43,4 +43,31 @@ object EpgFetcher {
         }
         return Result(programmes, nameToId, failures)
     }
+
+    /** Neuer Stand nach einem Abruf. [keptIds] = aus dem bisherigen Stand übernommene Kanäle. */
+    data class Merged(
+        val programmes: Map<String, List<EpgProgramme>>,
+        val nameToId: Map<String, String>,
+        val keptIds: Set<String>
+    )
+
+    /**
+     * Führt einen Abruf mit dem bisherigen Stand zusammen: Sind Quellen fehlgeschlagen, bleiben
+     * deren Sendungen erhalten, statt den Programmführer zu leeren. Null = nichts Neues, der
+     * bisherige Stand (samt Zeitstempel) soll unverändert bleiben.
+     */
+    fun merge(
+        channels: List<Channel>,
+        oldProgrammes: Map<String, List<EpgProgramme>>,
+        oldNames: Map<String, String>,
+        result: Result
+    ): Merged? {
+        if (result.failedSources == 0) return Merged(result.programmes, result.nameToId, emptySet())
+        if (result.programmes.isEmpty()) return null
+        val names = channels.mapTo(HashSet()) { normalizeChannelName(it.name) }
+        val keptNames = oldNames.filter { (name, id) -> name in names && name !in result.nameToId && id in oldProgrammes }
+        val wantedIds = channels.mapNotNullTo(HashSet()) { it.tvgId?.lowercase() } + keptNames.values
+        val kept = oldProgrammes.filterKeys { it in wantedIds && it !in result.programmes }
+        return Merged(result.programmes + kept, result.nameToId + keptNames, kept.keys)
+    }
 }

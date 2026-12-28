@@ -33,7 +33,28 @@ data class PlaylistEntry(val name: String, val url: String)
  * Nötig, weil [PlaylistRepository]s Resume-Positionen nur URL→Position speichern und die
  * Xtream-Kataloge (Titel/Poster) erst lazy geladen werden.
  */
-data class WatchMeta(val title: String, val poster: String?, val ts: Long, val durationMs: Long = 0L)
+data class WatchMeta(
+    val title: String,
+    val poster: String?,
+    val ts: Long,
+    val durationMs: Long = 0L,
+    /** Adresse beim letzten Start (der Schlüssel der Map enthält keine Zugangsdaten mehr). */
+    val url: String = "",
+    /** Serie der Episode — damit nach „Weiter schauen“ die nächste Folge bekannt ist. */
+    val seriesId: Int? = null
+)
+
+/** Erinnerung an eine kommende Sendung (TV-Guide). */
+data class Reminder(val channelKey: String, val channelName: String, val title: String, val startMs: Long) {
+    val id: String get() = "$startMs|$channelKey"
+}
+
+/** Gespeicherter EPG-Stand; [savedAt] = Zeitpunkt des Abrufs. */
+data class EpgCache(
+    val programmes: Map<String, List<EpgProgramme>>,
+    val nameToId: Map<String, String>,
+    val savedAt: Long
+)
 
 /**
  * Persistiert App-Daten: aktive M3U-URL, geparste Kanäle (als JSON), Favoriten,
@@ -70,6 +91,13 @@ class PlaylistRepository(private val context: Context) {
         val XTREAM_LINKS = stringPreferencesKey("xtream_links_json")
         // Playlists, für die der Nutzer die Xtream-Erkennung abgelehnt hat
         val XTREAM_DISMISSED = stringSetPreferencesKey("xtream_dismissed")
+        val WATCHED = stringPreferencesKey("watched_json") // ["key", ...] älteste zuerst
+        val VOD_SORT = stringPreferencesKey("vod_sort")
+        val SERIES_SORT = stringPreferencesKey("series_sort")
+        val DPAD_ZAP = stringPreferencesKey("dpad_zap") // "true"/"false": HOCH/RUNTER zappt (TV)
+        val REMINDERS = stringPreferencesKey("reminders_json")
+        // Playlist-URL -> automatisch ergänzte EPG-Quellen (werden mit der Playlist entfernt)
+        val AUTO_EPG = stringPreferencesKey("auto_epg_json")
     }
 
     private companion object {
@@ -77,6 +105,7 @@ class PlaylistRepository(private val context: Context) {
         const val MAX_WATCH_META = 30
         const val MAX_SEARCH_HISTORY = 8
         const val MAX_RESUME_POSITIONS = 100
+        const val MAX_WATCHED = 3000
     }
 
     val urlFlow: Flow<String> = context.dataStore.data.map { it[Keys.URL] ?: "" }
@@ -145,6 +174,161 @@ class PlaylistRepository(private val context: Context) {
 
     val xtreamDismissedFlow: Flow<Set<String>> =
         context.dataStore.data.map { it[Keys.XTREAM_DISMISSED] ?: emptySet() }
+
+    val watchedFlow: Flow<Set<String>> = context.dataStore.data.map { prefs ->
+        prefs[Keys.WATCHED]?.let(::decodeStringList)?.toSet() ?: emptySet()
+    }
+
+    val vodSortFlow: Flow<String> = context.dataStore.data.map { it[Keys.VOD_SORT] ?: "" }
+
+    val seriesSortFlow: Flow<String> = context.dataStore.data.map { it[Keys.SERIES_SORT] ?: "" }
+
+    val dpadZapFlow: Flow<Boolean> = context.dataStore.data.map { it[Keys.DPAD_ZAP] == "true" }
+
+    val remindersFlow: Flow<List<Reminder>> = context.dataStore.data.map { prefs ->
+        prefs[Keys.REMINDERS]?.let(::decodeReminders) ?: emptyList()
+    }
+
+    suspend fun saveVodSort(sort: String) {
+        context.dataStore.edit { it[Keys.VOD_SORT] = sort }
+    }
+
+    suspend fun saveSeriesSort(sort: String) {
+        context.dataStore.edit { it[Keys.SERIES_SORT] = sort }
+    }
+
+    suspend fun saveDpadZap(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DPAD_ZAP] = enabled.toString() }
+    }
+
+    /** Ändert die Erinnerungen in einem Schritt (Worker und App greifen beide darauf zu). */
+    suspend fun updateReminders(change: (List<Reminder>) -> List<Reminder>) {
+        context.dataStore.edit { prefs ->
+            val updated = change(prefs[Keys.REMINDERS]?.let(::decodeReminders) ?: emptyList())
+            prefs[Keys.REMINDERS] = JSONArray().apply {
+                updated.forEach {
+                    put(
+                        JSONObject().put("key", it.channelKey).put("channel", it.channelName)
+                            .put("title", it.title).put("start", it.startMs)
+                    )
+                }
+            }.toString()
+        }
+    }
+
+    private fun decodeReminders(json: String): List<Reminder> = try {
+        val array = JSONArray(json)
+        List(array.length()) { i ->
+            val o = array.getJSONObject(i)
+            Reminder(o.getString("key"), o.optString("channel"), o.optString("title"), o.getLong("start"))
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    /** Titel als gesehen markieren bzw. die Markierung entfernen. */
+    suspend fun setWatched(key: String, watched: Boolean) {
+        context.dataStore.edit { prefs -> prefs[Keys.WATCHED] = updatedWatched(prefs[Keys.WATCHED], key, watched) }
+    }
+
+    private fun updatedWatched(json: String?, key: String, watched: Boolean): String {
+        val others = (json?.let(::decodeStringList) ?: emptyList()).filter { it != key }
+        return JSONArray((if (watched) others + key else others).takeLast(MAX_WATCHED)).toString()
+    }
+
+    /** Automatisch ergänzte EPG-Quellen einer Playlist — auch solche, die der Nutzer wieder entfernt hat. */
+    suspend fun autoEpgSources(playlistUrl: String): Set<String> =
+        context.dataStore.data.first()[Keys.AUTO_EPG]?.let(::decodeStringSets)?.get(playlistUrl).orEmpty()
+
+    /** Merkt, welche EPG-Quellen automatisch zu einer Playlist gehören. */
+    suspend fun addAutoEpgSources(playlistUrl: String, sources: Collection<String>) {
+        if (sources.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val map = prefs[Keys.AUTO_EPG]?.let(::decodeStringSets) ?: emptyMap()
+            prefs[Keys.AUTO_EPG] = encodeStringSets(map + (playlistUrl to (map[playlistUrl].orEmpty() + sources)))
+        }
+    }
+
+    /**
+     * Vergisst eine Playlist und liefert ihre automatisch ergänzten EPG-Quellen, die keine andere
+     * Playlist mehr braucht.
+     */
+    suspend fun takeAutoEpgSources(playlistUrl: String): Set<String> {
+        var orphans = emptySet<String>()
+        context.dataStore.edit { prefs ->
+            val map = prefs[Keys.AUTO_EPG]?.let(::decodeStringSets) ?: emptyMap()
+            val rest = map - playlistUrl
+            orphans = map[playlistUrl].orEmpty() - rest.values.flatten().toSet()
+            prefs[Keys.AUTO_EPG] = encodeStringSets(rest)
+        }
+        return orphans
+    }
+
+    private fun encodeStringSets(map: Map<String, Set<String>>): String =
+        JSONObject().apply { map.forEach { (key, values) -> put(key, JSONArray(values.toList())) } }.toString()
+
+    private fun decodeStringSets(json: String): Map<String, Set<String>> = try {
+        val root = JSONObject(json)
+        buildMap { root.keys().forEach { put(it, decodeStringList(root.getJSONArray(it).toString()).toSet()) } }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    /**
+     * Stellt ältere Einträge auf Schlüssel ohne Zugangsdaten um (siehe StreamKeys.kt) — Favoriten,
+     * Verlauf, Positionen, „Weiter schauen“ und letzter Sender. Schreibt nur, wenn sich etwas ändert.
+     */
+    suspend fun migrateStreamKeys(accounts: Collection<XtreamAccount>) {
+        if (accounts.isEmpty()) return
+        fun convert(key: String): String {
+            if ("://" !in key) return key
+            for (account in accounts) streamKey(key, account).let { if (it != key) return it }
+            return key
+        }
+        val prefs = context.dataStore.data.first()
+        val stored = prefs[Keys.FAVORITES].orEmpty() +
+            prefs[Keys.RECENT_CHANNELS]?.let(::decodeStringList).orEmpty() +
+            prefs[Keys.RESUME]?.let(::decodeResume)?.keys.orEmpty() +
+            prefs[Keys.WATCH_META]?.let(::decodeWatchMeta)?.keys.orEmpty() +
+            listOfNotNull(prefs[Keys.LAST_CHANNEL])
+        if (stored.none { convert(it) != it }) return
+        context.dataStore.edit { p ->
+            p[Keys.FAVORITES]?.let { p[Keys.FAVORITES] = it.mapTo(HashSet(), ::convert) }
+            p[Keys.RECENT_CHANNELS]?.let { json ->
+                p[Keys.RECENT_CHANNELS] = JSONArray(decodeStringList(json).map(::convert).distinct()).toString()
+            }
+            p[Keys.LAST_CHANNEL]?.let { p[Keys.LAST_CHANNEL] = convert(it) }
+            p[Keys.RESUME]?.let { json ->
+                p[Keys.RESUME] = JSONObject(decodeResume(json).mapKeys { convert(it.key) } as Map<*, *>).toString()
+            }
+            p[Keys.WATCH_META]?.let { json ->
+                p[Keys.WATCH_META] = encodeWatchMeta(
+                    decodeWatchMeta(json).entries.associate { (key, meta) ->
+                        convert(key) to if (meta.url.isEmpty()) meta.copy(url = key) else meta
+                    }
+                )
+            }
+        }
+    }
+
+    /**
+     * Ältere Versionen speicherten ausgeblendete Kategorien und Serien-Favoriten nur mit ihrer
+     * Nummer — die beim nächsten Anbieter etwas anderes bedeutet. Sie werden einmalig dem
+     * Anbieter [host] zugeordnet.
+     */
+    suspend fun migrateProviderScope(host: String) {
+        fun scopedCategory(id: String) = if ('|' in id) id else "$host|$id"
+        fun scopedFavorite(key: String) =
+            if (key.startsWith("series:")) "xt:$host/show/${key.removePrefix("series:")}" else key
+        val prefs = context.dataStore.data.first()
+        val categories = prefs[Keys.HIDDEN_VOD].orEmpty() + prefs[Keys.HIDDEN_SERIES].orEmpty()
+        if (categories.none { '|' !in it } && prefs[Keys.FAVORITES].orEmpty().none { it.startsWith("series:") }) return
+        context.dataStore.edit { p ->
+            p[Keys.HIDDEN_VOD]?.let { p[Keys.HIDDEN_VOD] = it.mapTo(HashSet(), ::scopedCategory) }
+            p[Keys.HIDDEN_SERIES]?.let { p[Keys.HIDDEN_SERIES] = it.mapTo(HashSet(), ::scopedCategory) }
+            p[Keys.FAVORITES]?.let { p[Keys.FAVORITES] = it.mapTo(HashSet(), ::scopedFavorite) }
+        }
+    }
 
     suspend fun saveUrl(url: String) {
         context.dataStore.edit { it[Keys.URL] = url }
@@ -305,11 +489,11 @@ class PlaylistRepository(private val context: Context) {
     }
 
     /** Speichert Titel/Poster eines gestarteten VOD/Episoden-Streams für "Weiter schauen". */
-    suspend fun saveWatchMeta(url: String, title: String, poster: String?) {
+    suspend fun saveWatchMeta(key: String, url: String, title: String, poster: String?, seriesId: Int? = null) {
         context.dataStore.edit { prefs ->
             val current = prefs[Keys.WATCH_META]?.let(::decodeWatchMeta)?.toMutableMap() ?: mutableMapOf()
-            val existing = current[url]
-            current[url] = WatchMeta(title, poster, System.currentTimeMillis(), existing?.durationMs ?: 0L)
+            val existing = current[key]
+            current[key] = WatchMeta(title, poster, System.currentTimeMillis(), existing?.durationMs ?: 0L, url, seriesId)
             val trimmed = current.entries
                 .sortedByDescending { it.value.ts }
                 .take(MAX_WATCH_META)
@@ -321,14 +505,15 @@ class PlaylistRepository(private val context: Context) {
     /**
      * Speichert die Wiedergabeposition eines VOD-Titels (0 = zurücksetzen/fertig gesehen) und
      * ergänzt die Gesamtdauer in den Watch-Metadaten (erst der Player kennt sie) — in einem
-     * einzigen Schreibvorgang.
+     * einzigen Schreibvorgang. [finished] setzt zusätzlich den Gesehen-Haken.
      */
-    suspend fun saveProgress(url: String, positionMs: Long, durationMs: Long) {
+    suspend fun saveProgress(url: String, positionMs: Long, durationMs: Long, finished: Boolean = false) {
         context.dataStore.edit { prefs ->
             val resumes = prefs[Keys.RESUME]?.let(::decodeResume) ?: emptyMap()
             prefs[Keys.RESUME] = JSONObject(
                 updatedResumePositions(resumes, url, positionMs, MAX_RESUME_POSITIONS) as Map<*, *>
             ).toString()
+            if (finished) prefs[Keys.WATCHED] = updatedWatched(prefs[Keys.WATCHED], url, true)
 
             if (durationMs > 0) {
                 val meta = prefs[Keys.WATCH_META]?.let(::decodeWatchMeta)
@@ -344,22 +529,48 @@ class PlaylistRepository(private val context: Context) {
 
     suspend fun saveEpgCache(
         programmes: Map<String, List<EpgProgramme>>,
-        nameToId: Map<String, String>
+        nameToId: Map<String, String>,
+        keepIds: Set<String> = emptySet()
     ) = withContext(Dispatchers.IO) {
-        runCatching { database.replaceEpg(programmes, nameToId) }
+        runCatching { database.replaceEpg(programmes, nameToId, keepIds) }
     }
+
+    /** Beschreibung einer Sendung (nicht im Speicher gehalten). */
+    suspend fun programmeDescription(programme: EpgProgramme): String? = withContext(Dispatchers.IO) {
+        runCatching { database.programmeDescription(programme.channelId, programme.startMs) }.getOrNull()
+    }
+
+    // ---------- Film-/Serien-Katalog ----------
+
+    suspend fun loadVodCatalog(host: String) = withContext(Dispatchers.IO) {
+        runCatching { database.readVod(host) }.getOrNull()
+    }
+
+    suspend fun loadSeriesCatalog(host: String) = withContext(Dispatchers.IO) {
+        runCatching { database.readSeries(host) }.getOrNull()
+    }
+
+    suspend fun saveVodCatalog(host: String, categories: Map<String, String>, items: List<VodItem>) =
+        withContext(Dispatchers.IO) { runCatching { database.replaceVod(host, categories, items) } }
+
+    suspend fun saveSeriesCatalog(host: String, categories: Map<String, String>, items: List<SeriesItem>) =
+        withContext(Dispatchers.IO) { runCatching { database.replaceSeries(host, categories, items) } }
 
     suspend fun clearEpgCache() = withContext(Dispatchers.IO) {
         runCatching { database.clearEpg() }
     }
 
-    /** Lädt den EPG-Cache, falls vorhanden und jünger als [maxAgeMs]; sonst null. */
-    suspend fun loadEpgCache(
-        maxAgeMs: Long
-    ): Pair<Map<String, List<EpgProgramme>>, Map<String, String>>? = withContext(Dispatchers.IO) {
+    /**
+     * Lädt den gespeicherten EPG-Stand — auch einen älteren: Die Daten reichen 36 h voraus und
+     * sind besser als ein leerer Programmführer. Ob neu geladen werden muss, zeigt savedAt.
+     */
+    suspend fun loadEpgCache(): EpgCache? = withContext(Dispatchers.IO) {
         // Alter JSON-Cache früherer Versionen: nicht migrieren (ist ohnehin nach 12 h veraltet).
         File(context.filesDir, "epg_cache.json").takeIf { it.exists() }?.delete()
-        runCatching { database.readEpg(maxAgeMs) }.getOrNull()
+        runCatching {
+            val savedAt = database.epgSavedAt() ?: return@runCatching null
+            database.readEpg(Long.MAX_VALUE)?.let { (programmes, names) -> EpgCache(programmes, names, savedAt) }
+        }.getOrNull()
     }
 
     private fun decodeResume(json: String): Map<String, Long> = try {
@@ -384,6 +595,8 @@ class PlaylistRepository(private val context: Context) {
                 put("poster", m.poster ?: JSONObject.NULL)
                 put("ts", m.ts)
                 put("duration", m.durationMs)
+                put("url", m.url)
+                m.seriesId?.let { put("series", it) }
             })
         }
         return root.toString()
@@ -400,7 +613,10 @@ class PlaylistRepository(private val context: Context) {
                         title = obj.optString("title"),
                         poster = obj.optString("poster").ifEmpty { null }?.takeIf { it != "null" },
                         ts = obj.optLong("ts"),
-                        durationMs = obj.optLong("duration")
+                        durationMs = obj.optLong("duration"),
+                        // Ältere Einträge: dort war der Schlüssel zugleich die Adresse.
+                        url = obj.optString("url").ifEmpty { if ("://" in url) url else "" },
+                        seriesId = if (obj.has("series")) obj.optInt("series") else null
                     )
                 )
             }
@@ -437,6 +653,12 @@ class PlaylistRepository(private val context: Context) {
             put("resizeMode", prefs[Keys.RESIZE_MODE] ?: "fit")
             put("autoFrameRate", prefs[Keys.AUTO_FRAME_RATE] ?: "false")
             put("timeshift", prefs[Keys.TIMESHIFT] ?: "false")
+            put("resumePositions", prefs[Keys.RESUME] ?: "{}")
+            put("watched", prefs[Keys.WATCHED] ?: "[]")
+            put("vodSort", prefs[Keys.VOD_SORT] ?: "")
+            put("seriesSort", prefs[Keys.SERIES_SORT] ?: "")
+            put("dpadZap", prefs[Keys.DPAD_ZAP] ?: "false")
+            put("autoEpg", prefs[Keys.AUTO_EPG] ?: "{}")
             put("xtreamLinks", prefs[Keys.XTREAM_LINKS] ?: "{}")
             put("xtreamDismissed", JSONArray((prefs[Keys.XTREAM_DISMISSED] ?: emptySet()).toList()))
         }
@@ -461,7 +683,7 @@ class PlaylistRepository(private val context: Context) {
         } else {
             backupFile.readText()
         }
-        val root = JSONObject(text)
+        val root = parseBackup(text)
         fun jsonToSet(name: String): Set<String> {
             val array = root.optJSONArray(name) ?: JSONArray()
             return buildSet { for (i in 0 until array.length()) add(array.getString(i)) }
@@ -482,6 +704,13 @@ class PlaylistRepository(private val context: Context) {
             prefs[Keys.RESIZE_MODE] = root.optString("resizeMode", "fit")
             prefs[Keys.AUTO_FRAME_RATE] = root.optString("autoFrameRate", "false")
             prefs[Keys.TIMESHIFT] = root.optString("timeshift", "false")
+            // Fehlen in Sicherungen älterer Versionen — dann den vorhandenen Stand behalten.
+            if (root.has("resumePositions")) prefs[Keys.RESUME] = root.getString("resumePositions")
+            if (root.has("watched")) prefs[Keys.WATCHED] = root.getString("watched")
+            prefs[Keys.VOD_SORT] = root.optString("vodSort")
+            prefs[Keys.SERIES_SORT] = root.optString("seriesSort")
+            prefs[Keys.DPAD_ZAP] = root.optString("dpadZap", "false")
+            prefs[Keys.AUTO_EPG] = root.optString("autoEpg", "{}")
             prefs[Keys.XTREAM_LINKS] = root.optString("xtreamLinks", "{}")
             prefs[Keys.XTREAM_DISMISSED] = jsonToSet("xtreamDismissed")
         }
@@ -562,4 +791,16 @@ internal fun updatedResumePositions(
     if (positionMs > 0) updated[url] = positionMs
     while (updated.size > limit) updated.remove(updated.keys.first())
     return updated
+}
+
+/**
+ * Prüft, ob eine Datei wirklich eine ZekIPTV-Sicherung ist — jede andere JSON-Datei würde sonst
+ * Playlists und Favoriten mit Leerwerten überschreiben.
+ */
+internal fun parseBackup(text: String): JSONObject {
+    val root = runCatching { JSONObject(text) }.getOrNull()
+    val valid = root != null && root.has("url") && root.optJSONArray("favorites") != null &&
+        runCatching { JSONArray(root.getString("playlists")) }.isSuccess
+    if (!valid) throw java.io.IOException("Diese Datei ist keine ZekIPTV-Sicherung.")
+    return root
 }

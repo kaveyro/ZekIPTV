@@ -333,6 +333,15 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
                 onToggle = { mainViewModel.setAutoplayLast(!autoplay) }
             )
         }
+        if (isTv) item(key = "settings_15b") {
+            val zap by mainViewModel.dpadZap
+            SwitchRow(
+                title = "Mit ▲/▼ umschalten",
+                subtitle = "Live-TV: Hoch/Runter wechselt den Sender (sonst zeigt Hoch die Programm-Info).",
+                checked = zap,
+                onToggle = { mainViewModel.setDpadZap(!zap) }
+            )
+        }
         item(key = "settings_16") {
             val timeshiftOn by mainViewModel.timeshift
             SwitchRow(
@@ -484,7 +493,7 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
         }
         item(key = "settings_33") {
             Hint(
-                "Sichert Playlists, Favoriten, EPG-Quellen und Einstellungen als JSON-Datei " +
+                "Sichert Playlists, Favoriten, Wiedergabepositionen, EPG-Quellen und Einstellungen als JSON-Datei " +
                     "(Speicherort wählbar; ohne Dateiauswahl im App-Ordner). Achtung: Die Datei " +
                     "enthält die Playlist-URLs inklusive Zugangsdaten."
             )
@@ -532,10 +541,13 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
                     "Im Player öffnet ◀ (links) die Senderliste zum Zappen, ▲ (hoch) die Programm-Info " +
                         "und die MENÜ-Taste (☰) Senderwechsel, Tonspur, Untertitel und Sleep-Timer. " +
                         "OK zeigt die Steuerleiste, Zifferntasten wählen einen Sender direkt. " +
-                        "In Senderlisten öffnet MENÜ die Sender-Aktionen; die Spultasten blättern seitenweise."
+                        "In Filmen und Serien spulen ◀ und ▶. " +
+                        "In Senderlisten öffnet MENÜ die Sender-Aktionen; die Spultasten blättern seitenweise. " +
+                        "OK gedrückt halten markiert Episoden als gesehen und zeigt im TV-Guide Details."
                 } else {
                     "Im Player zeigt Antippen die Steuerleiste; oben rechts liegen Programm-Info, " +
                         "Senderwechsel und das Menü (Tonspur, Untertitel, Bildformat, Sleep-Timer). " +
+                        "Wischen auf dem Bild: links Helligkeit, rechts Lautstärke, waagerecht spulen (Filme/Serien). " +
                         "In Senderlisten öffnet ⋮ (oder langes Drücken) die Sender-Aktionen."
                 }
             )

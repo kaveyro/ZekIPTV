@@ -1,6 +1,7 @@
 package com.zekikoese
 
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -66,6 +67,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Playlist/EPG alle 12 h im Hintergrund aktualisieren.
         RefreshWorker.schedule(applicationContext)
+        if (savedInstanceState == null) handleReminderIntent(intent)
         // Timeshift-Reste einer früheren (z. B. abgestürzten) Sitzung entfernen.
         if (savedInstanceState == null) {
             Thread { TimeshiftRecorder.cleanUp(cacheDir) }.start()
@@ -110,6 +112,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Android 13+: Benachrichtigungen erst anfragen, wenn die erste Erinnerung gesetzt wird.
+            val notificationLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                if (!granted) mainViewModel.showMessage("Ohne Benachrichtigungen erscheinen Erinnerungen nur in der geöffneten App.")
+            }
+            val notificationRequest by mainViewModel.notificationPermissionRequest
+            LaunchedEffect(notificationRequest) {
+                if (notificationRequest && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    mainViewModel.notificationPermissionRequest.value = false
+                    runCatching { notificationLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+                }
+            }
+
             // Android 12+: Bild-in-Bild automatisch beim Verlassen starten (flüssigerer Übergang).
             val playing = mainViewModel.playingMedia.value != null || mainViewModel.selectedChannel.value != null
             LaunchedEffect(playing, isTv) {
@@ -145,6 +161,27 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ReminderWorker.appVisible = true
+        mainViewModel.checkReminders()
+    }
+
+    override fun onStop() {
+        ReminderWorker.appVisible = false
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleReminderIntent(intent)
+    }
+
+    /** Aus einer Erinnerung geöffnet: auf deren Sender umschalten. */
+    private fun handleReminderIntent(intent: Intent?) {
+        intent?.getStringExtra(ReminderWorker.EXTRA_CHANNEL_KEY)?.let(mainViewModel::openChannelByKey)
     }
 
     private fun updateAutoEnterPip(enabled: Boolean) {
@@ -198,7 +235,7 @@ fun IptvApp(mainViewModel: MainViewModel = viewModel()) {
     val focusedBackdrop by mainViewModel.focusedBackdrop
 
     val media = vodMedia ?: selectedChannel?.let {
-        PlayingMedia(it.url, it.name, isLive = true, userAgent = it.userAgent, referrer = it.referrer)
+        PlayingMedia(it.url, it.name, isLive = true, userAgent = it.userAgent, referrer = it.referrer, key = it.key)
     }
     val liveChannel = if (media?.isLive == true) selectedChannel else null
 
@@ -250,7 +287,7 @@ fun IptvApp(mainViewModel: MainViewModel = viewModel()) {
                             epg = liveChannel?.let { mainViewModel.epgFor(it) } ?: EpgNowNext(null, null, null),
                             // Feste Nummer (Position unter "Alle") — unabhängig vom Kategorie-Filter.
                             channelNumber = liveChannel?.let { mainViewModel.channelNumberOf(it) },
-                            resumeMs = mainViewModel.resumeFor(it.url),
+                            resumeMs = mainViewModel.resumeFor(it.key),
                             sleepMinutes = mainViewModel.sleepTimerMinutes.value,
                             resizeMode = mainViewModel.resizeMode.value,
                             autoFrameRate = mainViewModel.autoFrameRate.value,
@@ -270,7 +307,12 @@ fun IptvApp(mainViewModel: MainViewModel = viewModel()) {
                                 { mainViewModel.swapToPreviousChannel() }
                             } else null,
                             onCycleSleep = { mainViewModel.cycleSleepTimer() },
-                            onSaveResume = { url, position, duration -> mainViewModel.saveResume(url, position, duration) }
+                            sleepWarningSeconds = mainViewModel.sleepWarningSeconds.value,
+                            onExtendSleep = { mainViewModel.extendSleepTimer() },
+                            dpadZap = mainViewModel.dpadZap.value,
+                            nextEpisode = mainViewModel.upNext.value,
+                            onPlayNext = { mainViewModel.playNextEpisode() },
+                            onSaveResume = { key, position, duration -> mainViewModel.saveResume(key, position, duration) }
                         )
                     }
 
@@ -286,6 +328,17 @@ fun IptvApp(mainViewModel: MainViewModel = viewModel()) {
                     else -> MainScreen(mainViewModel)
                 }
             }
+        }
+
+        // Fällige Erinnerung — über jedem Bildschirm, auch während der Wiedergabe.
+        val reminder by mainViewModel.dueReminder
+        reminder?.takeIf { !LocalInPictureInPicture.current }?.let { due ->
+            ActionsDialog(
+                title = due.title,
+                subtitle = "Beginnt um ${clockLabel(due.startMs)} auf ${due.channelName}",
+                actions = listOf(DialogAction("Einschalten") { mainViewModel.openChannelByKey(due.channelKey) }),
+                onDismiss = { mainViewModel.dueReminder.value = null }
+            )
         }
 
         // Kurze Rückmeldungen (z. B. Favorit umgeschaltet). Auf dem TV ohne Aktionsknopf — eine
