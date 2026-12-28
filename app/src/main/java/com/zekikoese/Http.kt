@@ -8,6 +8,9 @@ import java.net.InetAddress
 import java.net.URL
 import java.util.zip.GZIPInputStream
 
+/** Antwort mit Fehlerstatus. */
+class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
 /** Gemeinsamer HTTP-Helfer für Playlist-, EPG- und Xtream-API-Abrufe. */
 object Http {
 
@@ -39,7 +42,7 @@ object Http {
                 }
                 else -> {
                     connection.disconnect()
-                    throw IOException("HTTP $code")
+                    throw HttpStatusException(code)
                 }
             }
         }

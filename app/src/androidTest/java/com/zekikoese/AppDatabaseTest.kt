@@ -42,6 +42,20 @@ class AppDatabaseTest {
     }
 
     @Test
+    fun remembersPlaylistOfChannelsAndCategoryOfTitles() {
+        assertNull(db.channelsSource())
+        db.replaceChannels(listOf(Channel("A", "http://h/1")), "http://liste")
+        assertEquals("http://liste", db.channelsSource())
+        assertTrue(db.channelsSavedAt()!! > 0)
+        db.replaceVod("host|u", emptyMap(), listOf(VodItem(2, "B", null, "7", "mkv"), VodItem(1, "A", null, null, "mp4")))
+        assertEquals("7", db.categoryOf("vod", "host|u", 2))
+        assertEquals("", db.categoryOf("vod", "host|u", 1))
+        assertNull(db.categoryOf("vod", "host|u", 3))
+        assertNull(db.categoryOf("vod", "andere|u", 2))
+        assertNull(db.categoryOf("series", "host|u", 2))
+    }
+
+    @Test
     fun replaceChannelsOverwritesAndRemembersEmptyList() {
         db.replaceChannels(listOf(Channel("A", "http://h/1")))
         db.replaceChannels(emptyList())

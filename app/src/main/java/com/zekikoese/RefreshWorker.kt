@@ -35,12 +35,13 @@ class RefreshWorker(
         // Inzwischen in der App eine andere Playlist gewählt? Dann deren Sender nicht überschreiben.
         if (repository.urlFlow.first() != url) return@withContext Result.success()
         if (channels != null && channels.isNotEmpty()) {
-            repository.saveChannels(channels)
+            repository.saveChannels(channels, url)
         }
 
         // EPG aktualisieren.
         val epgChannels = channels ?: repository.loadChannels()
         val sources = repository.epgSourcesFlow.first()
+        var epgFailed = false
         if (epgChannels.isNotEmpty() && sources.isNotEmpty()) {
             runCatching {
                 val result = EpgFetcher.fetch(epgChannels, sources)
@@ -48,15 +49,19 @@ class RefreshWorker(
                 val merged = EpgFetcher.merge(
                     epgChannels, old?.programmes.orEmpty(), old?.nameToId.orEmpty(), result
                 )
-                if (merged != null && merged.programmes.isNotEmpty()) {
+                epgFailed = merged == null
+                if (merged != null && merged.programmes.isNotEmpty() && repository.urlFlow.first() == url) {
                     repository.saveEpgCache(merged.programmes, merged.nameToId, merged.keptIds)
                 }
             }
         }
-        Result.success()
+        // Anbieter gerade nicht erreichbar: bald erneut versuchen statt erst in 12 Stunden.
+        if ((channels.isNullOrEmpty() || epgFailed) && runAttemptCount < MAX_RETRIES) Result.retry() else Result.success()
     }
 
     companion object {
+        private const val MAX_RETRIES = 3
+
         /** Plant den periodischen Refresh (einmalig; bestehende Planung bleibt erhalten). */
         fun schedule(context: Context) {
             val request = PeriodicWorkRequestBuilder<RefreshWorker>(12, TimeUnit.HOURS)

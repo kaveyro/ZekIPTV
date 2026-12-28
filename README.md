@@ -23,6 +23,8 @@ A modern Android IPTV player built with Kotlin and Jetpack Compose, optimized fo
   matching on TVs (e.g. 50 Hz for 25/50 fps broadcasts)
 - **Dolby/DTS audio**: FFmpeg audio decoder fallback (AC3, E-AC3, DTS, MP2) for devices without
   a hardware decoder
+- **Search**: Channels, movies, series and current/upcoming TV programmes, with reminders
+- **Continue watching**: Resume, restart, remove or mark as watched; offers the next episode
 - **Channel Favorites**: Mark and quickly access your favorite channels
 - **Parental PIN**: Lock hidden categories and backup import
 - **Category management**: Hide live, movie and series categories (with search and
@@ -137,6 +139,12 @@ It bundles the [Jellyfin Media3 FFmpeg decoder](https://github.com/jellyfin/jell
 
 ## Version History
 
+- **1.12.0**: Guide and channel list stay current while the app is left open, no duplicate
+  programmes with several EPG sources, maintenance pages no longer wipe the guide, a failed reload
+  keeps the channel list and is retried once, readable error messages, parental lock also covers
+  "continue watching" and autostart and locks again after leaving the settings, no playback started
+  in the background; search finds TV programmes, "continue watching" entries can be removed,
+  restarted or marked as watched and offer the next episode of a series
 - **1.11.0**: Live streams reconnect when the server closes them, live connection is released in
   the background, failed EPG downloads no longer wipe the guide, last guide shown instantly at
   start; favourites, history and positions survive new Xtream credentials; stored movie/series

@@ -14,10 +14,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -94,6 +98,8 @@ fun HomeScreen(
 
     // Zuletzt fokussierter Sender — die MENÜ-Taste öffnet dafür das Aktionsmenü.
     var focusedChannel by remember { mutableStateOf<Channel?>(null) }
+    var focusedWatch by remember { mutableStateOf<ContinueWatchingItem?>(null) }
+    var watchActions by remember { mutableStateOf<ContinueWatchingItem?>(null) }
 
     Column(
         modifier = Modifier
@@ -101,7 +107,11 @@ fun HomeScreen(
             .verticalScroll(rememberScrollState())
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Menu) {
-                    focusedChannel?.let { onChannelLongPress(it); true } ?: false
+                    when {
+                        focusedWatch != null -> { watchActions = focusedWatch; true }
+                        focusedChannel != null -> { focusedChannel?.let(onChannelLongPress); true }
+                        else -> false
+                    }
                 } else {
                     false
                 }
@@ -140,8 +150,14 @@ fun HomeScreen(
                         item = item,
                         modifier = if (index == 0) Modifier.focusRequester(firstCardFocus) else Modifier,
                         onFocusChange = { focused ->
-                            if (focused) mainViewModel.focusedBackdrop.value = item.poster
-                        }
+                            if (focused) {
+                                focusedWatch = item
+                                mainViewModel.focusedBackdrop.value = item.poster
+                            } else if (focusedWatch == item) {
+                                focusedWatch = null
+                            }
+                        },
+                        onMore = { watchActions = item }
                     ) { mainViewModel.playContinueWatching(item) }
                 }
             }
@@ -203,6 +219,20 @@ fun HomeScreen(
             Spacer(Modifier.height(28.dp))
         }
     }
+
+    watchActions?.let { item ->
+        ActionsDialog(
+            title = item.title,
+            subtitle = if (item.isUpNext) "Nächste Folge" else "Angefangen bei ${positionLabel(item.positionMs)}",
+            actions = buildList {
+                add(DialogAction(if (item.isUpNext) "Abspielen" else "Fortsetzen") { mainViewModel.playContinueWatching(item) })
+                if (!item.isUpNext) add(DialogAction("Von vorn beginnen") { mainViewModel.restartWatching(item) })
+                add(DialogAction("Als gesehen markieren") { mainViewModel.finishWatching(item) })
+                add(DialogAction("Aus „Weiter schauen“ entfernen", destructive = true) { mainViewModel.removeWatching(item) })
+            },
+            onDismiss = { watchActions = null }
+        )
+    }
 }
 
 @Composable
@@ -220,6 +250,7 @@ private fun ContinueWatchingCard(
     item: ContinueWatchingItem,
     modifier: Modifier = Modifier,
     onFocusChange: ((Boolean) -> Unit)? = null,
+    onMore: () -> Unit,
     onClick: () -> Unit
 ) {
     Column(
@@ -227,6 +258,7 @@ private fun ContinueWatchingCard(
             .width(240.dp)
             .tvFocusFrame(
                 onClick = onClick,
+                onLongClick = onMore,
                 focusedScale = 1.08f,
                 restColor = Color.Transparent,
                 onFocusChange = onFocusChange,
@@ -249,7 +281,30 @@ private fun ContinueWatchingCard(
                 textStyle = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.fillMaxSize()
             )
-            val progress = item.progress
+            if (item.isUpNext) {
+                Text(
+                    text = "Nächste Folge",
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            // Handy: Aktionen auch ohne Langdruck erreichbar.
+            if (!LocalIsTv.current) {
+                IconButton(onClick = onMore, modifier = Modifier.align(Alignment.TopEnd)) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "Aktionen",
+                        tint = Color.White,
+                        modifier = Modifier.background(Color.Black.copy(alpha = 0.5f), CircleShape).padding(4.dp)
+                    )
+                }
+            }
+            val progress = item.progress.takeUnless { item.isUpNext }
             if (progress != null) {
                 Box(
                     modifier = Modifier

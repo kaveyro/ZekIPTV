@@ -167,6 +167,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         ReminderWorker.appVisible = true
         mainViewModel.checkReminders()
+        mainViewModel.relockIfExpired()
+        mainViewModel.refreshStale()
     }
 
     override fun onStop() {

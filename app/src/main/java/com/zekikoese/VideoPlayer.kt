@@ -97,6 +97,7 @@ import com.zekikoese.ui.LocalInPictureInPicture
 import com.zekikoese.ui.LocalIsTv
 import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -165,6 +166,7 @@ fun VideoPlayer(
     onSaveResume: (String, Long, Long) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     // Immer die aktuellen Referenzen verwenden (factory/Listener laufen nur einmal).
     val currentOnZap by rememberUpdatedState(onZap)
     val currentOnSwapLast by rememberUpdatedState(onSwapLast)
@@ -324,6 +326,9 @@ fun VideoPlayer(
     LaunchedEffect(reconnectTrigger) {
         if (reconnectTrigger > 0) {
             delay(2_000L * failures)
+            // App inzwischen verlassen: erst bei der Rückkehr verbinden (siehe ON_START) — im
+            // Hintergrund liefe sonst der Ton weiter und die Verbindung wäre belegt.
+            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@LaunchedEffect
             // Timeshift: die beendete Aufnahme lässt sich nicht fortsetzen — neu einschalten.
             if (recorder.value != null && exoPlayer.playbackState == Player.STATE_ENDED) {
                 retuneKey++
@@ -332,8 +337,8 @@ fun VideoPlayer(
             // Live: an den aktuellen Live-Rand springen — nach längerem Abbruch liegt die alte
             // Position sonst außerhalb des HLS-Fensters (BehindLiveWindowException).
             if (currentMedia.isLive) exoPlayer.seekToDefaultPosition()
+            // Ohne play(): Eine Pause des Nutzers bleibt bestehen.
             exoPlayer.prepare()
-            exoPlayer.play()
         }
     }
 
@@ -374,6 +379,13 @@ fun VideoPlayer(
                 session.awaitReady(15_000)
             } finally {
                 timeshiftStarting = false
+            }
+            // Während des Wartens verlassen: Die Aufnahme ist beendet — bei der Rückkehr neu beginnen.
+            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                exoPlayer.playWhenReady = true
+                lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
+                retuneKey++
+                return@LaunchedEffect
             }
             if (ready) {
                 timeshiftActive = true
@@ -478,14 +490,16 @@ fun VideoPlayer(
     }
 
     // HOME/Standby: Filme pausieren, Live-Verbindung trennen; bei Rückkehr fortsetzen.
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         // Nur fortsetzen, wenn vor dem Verlassen auch abgespielt wurde (nicht nach manueller Pause).
         var resumeOnStart = true
         var disconnected = false
+        // ON_START kommt auch direkt beim Öffnen des Players — da ist noch nichts eingelegt.
+        var wasStopped = false
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    wasStopped = true
                     resumeOnStart = exoPlayer.playWhenReady
                     exoPlayer.pause()
                     reconnectTrigger = 0
@@ -504,9 +518,12 @@ fun VideoPlayer(
                     if (disconnected) {
                         disconnected = false
                         if (resumeOnStart || timeshiftActive) retuneKey++
-                    } else if (resumeOnStart && exoPlayer.playbackState != Player.STATE_ENDED) {
-                        exoPlayer.play()
+                    } else if (exoPlayer.playbackState != Player.STATE_ENDED) {
+                        // Abbruch kurz vor dem Verlassen: Der verschobene Neuversuch folgt jetzt.
+                        if (wasStopped && exoPlayer.playbackState == Player.STATE_IDLE && playerError == null) exoPlayer.prepare()
+                        if (resumeOnStart) exoPlayer.play()
                     }
+                    wasStopped = false
                 }
                 else -> Unit
             }

@@ -2,10 +2,19 @@ package com.zekikoese
 
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import org.json.JSONException
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.SSLException
 
 /** Ladezustand eines Anbieter-Katalogs (Filme, Serien, Episoden). */
 sealed interface ContentState {
@@ -85,6 +94,34 @@ internal fun playbackErrorMessage(errorCode: Int, httpStatus: Int?, codeName: St
         "Dieses Gerät kann das Video- oder Tonformat nicht abspielen."
     else -> "Wiedergabe fehlgeschlagen ($codeName)."
 }
+
+/** Verständliche Fehlermeldung für einen gescheiterten Abruf (Playlist, Kataloge, Konto). */
+internal fun loadErrorMessage(error: Throwable): String = when {
+    error is HttpStatusException && (error.code == 401 || error.code == 403) ->
+        "Zugriff verweigert (HTTP ${error.code}) – Zugang abgelaufen oder gesperrt."
+    error is HttpStatusException && (error.code == 404 || error.code == 410) ->
+        "Unter dieser Adresse gibt es nichts (HTTP ${error.code})."
+    error is HttpStatusException && error.code >= 500 ->
+        "Der Server des Anbieters meldet einen Fehler (HTTP ${error.code}). Später erneut versuchen."
+    error is HttpStatusException -> "Der Server hat die Anfrage abgelehnt (HTTP ${error.code})."
+    error is UnknownHostException -> "Server nicht gefunden – Internetverbindung und Adresse prüfen."
+    error is SocketTimeoutException -> "Der Server antwortet nicht."
+    error is ConnectException || error is NoRouteToHostException -> "Keine Verbindung zum Server."
+    error is SSLException -> "Die sichere Verbindung zum Server ist fehlgeschlagen."
+    isConnectionDrop(error) -> "Die Verbindung wurde unterbrochen."
+    error is JSONException -> "Der Server hat unerwartet geantwortet."
+    else -> error.message ?: "Unbekannter Fehler."
+}
+
+/** Verbindung mittendrin abgebrochen. */
+private fun isConnectionDrop(error: Throwable): Boolean =
+    error is SocketException || error is EOFException ||
+        error is IOException && error.message.orEmpty().contains("unexpected end of stream")
+
+/** Kurzer Aussetzer, bei dem ein sofortiger zweiter Versuch lohnt (kein Ablehnen, kein langes Warten). */
+internal fun isTransientError(error: Throwable): Boolean =
+    error is UnknownHostException || isConnectionDrop(error) ||
+        error is HttpStatusException && error.code in 502..504
 
 /**
  * Anzeigename einer Tonspur: Sprache ausgeschrieben, dazu Format und Kanäle — damit zwei
@@ -275,6 +312,81 @@ private fun hasWordStart(text: String, query: String, first: Int): Boolean {
         index = text.indexOf(query, index + 1, ignoreCase = true)
     }
     return false
+}
+
+/** Sendung aus dem Programmführer als Suchtreffer. */
+data class ProgrammeHit(val channel: Channel, val programme: EpgProgramme)
+
+/**
+ * Sender mit Programm und ihre EPG-ID. Varianten desselben Senders (HD, SD …) teilen sich ein
+ * Programm — davon zählt nur die erste, sonst stünde jede Sendung mehrfach in der Suche.
+ */
+internal fun channelsWithGuide(
+    channels: List<Channel>,
+    programmes: Map<String, List<EpgProgramme>>,
+    nameToId: Map<String, String>
+): List<Pair<Channel, String>> {
+    if (programmes.isEmpty()) return emptyList()
+    val seen = HashSet<String>()
+    return channels.mapNotNull { channel ->
+        val id = channel.tvgId?.lowercase()?.takeIf { it in programmes }
+            ?: nameToId[normalizeChannelName(channel.name)]?.takeIf { it in programmes }
+        if (id != null && seen.add(id)) channel to id else null
+    }
+}
+
+/** Laufende und kommende Sendungen, deren Titel [query] enthält — nach Beginn sortiert. */
+internal fun searchProgrammes(
+    query: String,
+    guide: List<Pair<Channel, String>>,
+    programmes: Map<String, List<EpgProgramme>>,
+    now: Long
+): List<ProgrammeHit> {
+    if (query.length < 2) return emptyList()
+    return guide.flatMap { (channel, id) ->
+        programmes[id].orEmpty()
+            .filter { it.stopMs > now && it.title.contains(query, ignoreCase = true) }
+            .map { ProgrammeHit(channel, it) }
+    }.sortedBy { it.programme.startMs }
+}
+
+// ---------- Weiter schauen ----------
+
+/** Fasst die Folgen einer Serie zusammen (ein Eintrag je Serie); Filme stehen für sich. */
+internal fun watchGroup(key: String, seriesId: Int?): String =
+    if (seriesId == null) key else "${key.substringBeforeLast('/')}#$seriesId"
+
+/**
+ * Einträge der Reihe „Weiter schauen“, neueste zuerst: angefangene Titel und die nächste Folge
+ * nach einer zu Ende gesehenen — je Serie nur der jüngste Eintrag.
+ */
+internal fun continueWatchingItems(
+    meta: Map<String, WatchMeta>,
+    positions: Map<String, Long>,
+    isHidden: (String, WatchMeta) -> Boolean
+): List<ContinueWatchingItem> = meta.entries.asSequence()
+    .filter { (key, m) -> m.upNext || (positions[key] ?: 0L) > 10_000 }
+    .filterNot { (key, m) -> isHidden(key, m) }
+    .sortedByDescending { it.value.ts }
+    .distinctBy { (key, m) -> watchGroup(key, m.seriesId) }
+    .take(15)
+    .map { (key, m) ->
+        ContinueWatchingItem(
+            key, m.url.ifEmpty { key }, m.title, m.poster, positions[key] ?: 0L, m.durationMs, m.seriesId, m.category
+        )
+    }
+    .toList()
+
+/**
+ * Jugendschutz: Gehört der Titel zu einer ausgeblendeten Kategorie ("Anbieter|ID")? Ist seine
+ * Kategorie nicht bekannt, bleibt er verborgen, sobald beim Anbieter überhaupt etwas gesperrt ist.
+ */
+internal fun isWatchHidden(key: String, meta: WatchMeta, hiddenVod: Set<String>, hiddenSeries: Set<String>): Boolean {
+    val hidden = if (meta.seriesId != null || "/series/" in key) hiddenSeries else hiddenVod
+    val category = meta.category
+    if (category != null) return category in hidden || category.substringAfter('|') in hidden
+    val provider = if (key.startsWith("xt:")) key.removePrefix("xt:").substringBefore('/') + "|" else ""
+    return hidden.any { it.startsWith(provider) || '|' !in it }
 }
 
 // ---------- Kataloge ----------

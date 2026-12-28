@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -97,6 +98,9 @@ import kotlinx.coroutines.delay
 
 /** Sprungweite (Einträge) beim Blättern mit den Vor-/Zurückspulen-Tasten in langen Listen. */
 private const val PAGE_JUMP = 10
+
+/** So viele Sendungen zeigt die Suche zunächst — Filme und Serien sollen nicht weit nach unten rutschen. */
+private const val PROGRAMME_PREVIEW = 5
 
 /** Zeitfenster für das zweite „Zurück“ zum Beenden (Handy). */
 private const val EXIT_CONFIRM_MS = 3_000L
@@ -163,7 +167,10 @@ fun MainScreen(mainViewModel: MainViewModel = viewModel()) {
             label = "destinationTransition"
         ) { dest ->
             when (dest) {
-                NavDestination.SEARCH -> SearchScreen(mainViewModel) { actionsChannel = it }
+                NavDestination.SEARCH -> SearchScreen(
+                    mainViewModel,
+                    onProgrammeClick = { detailProgramme = it.channel to it.programme }
+                ) { actionsChannel = it }
                 NavDestination.HOME -> HomeScreen(mainViewModel) { actionsChannel = it }
                 NavDestination.LIVE -> LiveScreen(mainViewModel) { actionsChannel = it }
                 NavDestination.GUIDE -> GuideScreen(mainViewModel)
@@ -269,7 +276,10 @@ fun MainScreen(mainViewModel: MainViewModel = viewModel()) {
                 mainViewModel.closeEpg()
                 mainViewModel.selectChannel(channel, mainViewModel.channelsForGroup(null))
             },
-            onShowDay = null,
+            // Aus der Suche: weiter zum ganzen Tag. Aus dem Tagesprogramm heraus überflüssig.
+            onShowDay = if (epgDialogChannel == null) {
+                { mainViewModel.openEpgFor(channel) }
+            } else null,
             onDismiss = { detailProgramme = null }
         )
     }
@@ -312,6 +322,7 @@ internal fun ScreenTitle(title: String) {
 @Composable
 private fun SearchScreen(
     mainViewModel: MainViewModel,
+    onProgrammeClick: (ProgrammeHit) -> Unit,
     onChannelLongPress: (Channel) -> Unit
 ) {
     val search by mainViewModel.searchQuery
@@ -339,7 +350,7 @@ private fun SearchScreen(
         OutlinedTextField(
             value = search,
             onValueChange = mainViewModel::onSearchChange,
-            label = { Text("Sender, Filme, Serien…") },
+            label = { Text("Sender, Sendungen, Filme, Serien…") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().then(escapeDownOnDpad)
         )
@@ -374,10 +385,10 @@ private fun SearchScreen(
             EmptyState(
                 icon = Icons.Filled.Info,
                 title = "Suchbegriff eingeben",
-                subtitle = "Durchsucht Live-TV, Filme und Serien."
+                subtitle = "Durchsucht Sender, TV-Programm, Filme und Serien."
             )
         } else {
-            SearchResults(mainViewModel, onChannelLongPress)
+            SearchResults(mainViewModel, onProgrammeClick, onChannelLongPress)
         }
     }
 }
@@ -425,12 +436,17 @@ fun EmptyState(
 @Composable
 private fun SearchResults(
     mainViewModel: MainViewModel,
+    onProgrammeClick: (ProgrammeHit) -> Unit,
     onChannelLongPress: (Channel) -> Unit
 ) {
     val hits by mainViewModel.searchHits
     val channels = hits.channels
     val vod = hits.vod
     val series = hits.series
+    val now by mainViewModel.epgTick
+    // Inzwischen beendete Sendungen fallen weg (die Suche selbst läuft nur bei neuer Eingabe).
+    val programmes = remember(hits.programmes, now) { hits.programmes.filter { it.programme.stopMs > now } }
+    val reminders by mainViewModel.reminders
     val watched by mainViewModel.watched
     val catalogsLoading = mainViewModel.vodState.value == ContentState.Loading ||
         mainViewModel.seriesState.value == ContentState.Loading
@@ -476,7 +492,23 @@ private fun SearchResults(
     fun focusTarget(key: String) =
         if (key == mainViewModel.searchFocusKey) Modifier.focusRequester(resultFocus) else Modifier
 
-    if (channels.isEmpty() && vod.isEmpty() && series.isEmpty()) {
+    // „Alle anzeigen“: Der Knopf verschwindet — auf dem TV den Fokus auf die erste neue Zeile setzen.
+    val showAllProgrammes = mainViewModel.searchProgrammesExpanded.value == hits.query
+    val firstExtraFocus = remember { FocusRequester() }
+    var expandedNow by remember { mutableStateOf(false) }
+    LaunchedEffect(expandedNow) {
+        if (!expandedNow) return@LaunchedEffect
+        repeat(10) {
+            awaitFrame()
+            if (!isTv || runCatching { firstExtraFocus.requestFocus() }.isSuccess) {
+                expandedNow = false
+                return@LaunchedEffect
+            }
+        }
+        expandedNow = false
+    }
+
+    if (channels.isEmpty() && vod.isEmpty() && series.isEmpty() && programmes.isEmpty()) {
         // Solange noch gesucht oder geladen wird, nicht voreilig „Keine Treffer“ melden.
         if (hits.query != query.trim() || catalogsLoading) {
             EmptyState(
@@ -519,6 +551,40 @@ private fun SearchResults(
                         onLongClick = { onChannelLongPress(channel) },
                         onMore = { onChannelLongPress(channel) }
                     )
+                }
+            }
+            if (programmes.isNotEmpty()) {
+                item { SearchSectionTitle("Im TV-Programm (${programmes.size})") }
+                val shown = if (showAllProgrammes) programmes else programmes.take(PROGRAMME_PREVIEW)
+                itemsIndexed(shown, key = { _, hit -> programmeHitKey(hit) }) { index, hit ->
+                    val key = programmeHitKey(hit)
+                    ProgrammeRow(
+                        hit = hit,
+                        now = now,
+                        hasReminder = reminders.any {
+                            it.channelKey == hit.channel.key && it.startMs == hit.programme.startMs
+                        },
+                        modifier = focusTarget(key)
+                            .then(if (index == PROGRAMME_PREVIEW) Modifier.focusRequester(firstExtraFocus) else Modifier),
+                        onClick = {
+                            mainViewModel.searchFocusKey = key
+                            mainViewModel.recordSearchQuery()
+                            onProgrammeClick(hit)
+                        }
+                    )
+                }
+                if (shown.size < programmes.size) {
+                    item(key = "programmes_all") {
+                        TvButton(
+                            text = "Alle ${programmes.size} Sendungen anzeigen",
+                            onClick = {
+                                mainViewModel.searchProgrammesExpanded.value = hits.query
+                                expandedNow = true
+                            },
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
             }
             if (vod.isNotEmpty()) {
@@ -1250,6 +1316,59 @@ private fun PosterCard(
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodyMedium
         )
+    }
+}
+
+private fun programmeHitKey(hit: ProgrammeHit) = "p" + hit.programme.channelId + "@" + hit.programme.startMs
+
+/** Sendung als Suchtreffer: Titel, Zeit und Sender. */
+@Composable
+private fun ProgrammeRow(
+    hit: ProgrammeHit,
+    now: Long,
+    hasReminder: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val programme = hit.programme
+    val running = programme.startMs <= now
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .tvFocusFrame(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ImageOrInitial(
+            model = hit.channel.logo,
+            name = hit.channel.name,
+            textStyle = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(6.dp))
+        )
+        Spacer(Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = programme.title,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = (if (running) "Läuft jetzt · " else "") + "${programmeTimeLabel(programme, now)} · ${hit.channel.name}",
+                color = if (running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        if (hasReminder) {
+            Icon(
+                imageVector = Icons.Filled.Notifications,
+                contentDescription = "Erinnerung gesetzt",
+                tint = MaterialTheme.colorScheme.tertiary
+            )
+        }
     }
 }
 

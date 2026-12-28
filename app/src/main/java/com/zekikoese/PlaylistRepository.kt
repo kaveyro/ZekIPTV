@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -41,7 +42,11 @@ data class WatchMeta(
     /** Adresse beim letzten Start (der Schlüssel der Map enthält keine Zugangsdaten mehr). */
     val url: String = "",
     /** Serie der Episode — damit nach „Weiter schauen“ die nächste Folge bekannt ist. */
-    val seriesId: Int? = null
+    val seriesId: Int? = null,
+    /** Nächste Folge einer Serie: steht in der Reihe, obwohl sie noch nicht angefangen ist. */
+    val upNext: Boolean = false,
+    /** Kategorie als "Anbieter|ID" für den Jugendschutz ("Anbieter|" = ohne); null = unbekannt. */
+    val category: String? = null
 )
 
 /** Erinnerung an eine kommende Sendung (TV-Guide). */
@@ -228,7 +233,48 @@ class PlaylistRepository(private val context: Context) {
 
     /** Titel als gesehen markieren bzw. die Markierung entfernen. */
     suspend fun setWatched(key: String, watched: Boolean) {
-        context.dataStore.edit { prefs -> prefs[Keys.WATCHED] = updatedWatched(prefs[Keys.WATCHED], key, watched) }
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WATCHED] = updatedWatched(prefs[Keys.WATCHED], key, watched)
+            if (watched) updateWatchMeta(prefs, key) { it.copy(upNext = false) }
+        }
+    }
+
+    private fun updateWatchMeta(prefs: MutablePreferences, key: String, change: (WatchMeta) -> WatchMeta) {
+        val meta = prefs[Keys.WATCH_META]?.let(::decodeWatchMeta) ?: return
+        val existing = meta[key] ?: return
+        val updated = change(existing)
+        if (updated != existing) prefs[Keys.WATCH_META] = encodeWatchMeta(meta + (key to updated))
+    }
+
+    /** Entfernt Titel aus „Weiter schauen“ — samt Wiedergabeposition. */
+    suspend fun removeWatching(keys: Set<String>) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WATCH_META]?.let { prefs[Keys.WATCH_META] = encodeWatchMeta(decodeWatchMeta(it) - keys) }
+            prefs[Keys.RESUME]?.let { prefs[Keys.RESUME] = JSONObject((decodeResume(it) - keys) as Map<*, *>).toString() }
+        }
+    }
+
+    /**
+     * Trägt fehlende Kategorien in „Weiter schauen“ nach (Einträge älterer Versionen), damit der
+     * Jugendschutz sie beurteilen kann. [catalog] = Kennung des gespeicherten Katalogs.
+     */
+    suspend fun fillWatchCategories(catalog: String, host: String) = withContext(Dispatchers.IO) {
+        val found = watchMetaFlow.first().filterValues { it.category == null }.mapNotNull { (key, meta) ->
+            val category = when {
+                key.startsWith("xt:$host/movie/") -> key.substringAfterLast('/').toIntOrNull()?.let {
+                    runCatching { database.categoryOf("vod", catalog, it) }.getOrNull()
+                }
+                key.startsWith("xt:$host/series/") -> meta.seriesId?.let {
+                    runCatching { database.categoryOf("series", catalog, it) }.getOrNull()
+                }
+                else -> null
+            }
+            category?.let { key to "$host|$it" }
+        }
+        if (found.isEmpty()) return@withContext
+        context.dataStore.edit { prefs ->
+            found.forEach { (key, category) -> updateWatchMeta(prefs, key) { it.copy(category = category) } }
+        }
     }
 
     private fun updatedWatched(json: String?, key: String, watched: Boolean): String {
@@ -342,10 +388,19 @@ class PlaylistRepository(private val context: Context) {
     private val database: AppDatabase get() = AppDatabase.get(context)
     private val legacyChannelsFile: File get() = File(context.filesDir, "channels.json")
 
-    suspend fun saveChannels(channels: List<Channel>) {
+    /** [source] = Adresse der Playlist, aus der die Sender stammen. */
+    suspend fun saveChannels(channels: List<Channel>, source: String = "") {
         withContext(Dispatchers.IO) {
-            channelsLock.withLock { database.replaceChannels(channels) }
+            channelsLock.withLock { database.replaceChannels(channels, source) }
         }
+    }
+
+    suspend fun channelsSavedAt(): Long? = withContext(Dispatchers.IO) {
+        runCatching { database.channelsSavedAt() }.getOrNull()
+    }
+
+    suspend fun channelsSource(): String? = withContext(Dispatchers.IO) {
+        runCatching { database.channelsSource() }.getOrNull()
     }
 
     /** Lädt die gespeicherten Kanäle; übernimmt einmalig ältere Speicherformate. */
@@ -489,11 +544,19 @@ class PlaylistRepository(private val context: Context) {
     }
 
     /** Speichert Titel/Poster eines gestarteten VOD/Episoden-Streams für "Weiter schauen". */
-    suspend fun saveWatchMeta(key: String, url: String, title: String, poster: String?, seriesId: Int? = null) {
+    suspend fun saveWatchMeta(
+        key: String, url: String, title: String, poster: String?,
+        seriesId: Int? = null, category: String? = null, upNext: Boolean = false
+    ) {
         context.dataStore.edit { prefs ->
             val current = prefs[Keys.WATCH_META]?.let(::decodeWatchMeta)?.toMutableMap() ?: mutableMapOf()
             val existing = current[key]
-            current[key] = WatchMeta(title, poster, System.currentTimeMillis(), existing?.durationMs ?: 0L, url, seriesId)
+            current[key] = WatchMeta(
+                title, poster, System.currentTimeMillis(), existing?.durationMs ?: 0L, url, seriesId,
+                // Bleibt gesetzt, bis die Folge zu Ende ist — sonst verschwände sie nach kurzem Hineinsehen.
+                upNext = upNext || existing?.upNext == true,
+                category = category ?: existing?.category
+            )
             val trimmed = current.entries
                 .sortedByDescending { it.value.ts }
                 .take(MAX_WATCH_META)
@@ -514,13 +577,11 @@ class PlaylistRepository(private val context: Context) {
                 updatedResumePositions(resumes, url, positionMs, MAX_RESUME_POSITIONS) as Map<*, *>
             ).toString()
             if (finished) prefs[Keys.WATCHED] = updatedWatched(prefs[Keys.WATCHED], url, true)
-
-            if (durationMs > 0) {
-                val meta = prefs[Keys.WATCH_META]?.let(::decodeWatchMeta)
-                val existing = meta?.get(url)
-                if (existing != null && existing.durationMs != durationMs) {
-                    prefs[Keys.WATCH_META] = encodeWatchMeta(meta + (url to existing.copy(durationMs = durationMs)))
-                }
+            updateWatchMeta(prefs, url) {
+                it.copy(
+                    durationMs = if (durationMs > 0) durationMs else it.durationMs,
+                    upNext = it.upNext && !finished
+                )
             }
         }
     }
@@ -597,6 +658,8 @@ class PlaylistRepository(private val context: Context) {
                 put("duration", m.durationMs)
                 put("url", m.url)
                 m.seriesId?.let { put("series", it) }
+                if (m.upNext) put("next", true)
+                m.category?.let { put("category", it) }
             })
         }
         return root.toString()
@@ -616,7 +679,9 @@ class PlaylistRepository(private val context: Context) {
                         durationMs = obj.optLong("duration"),
                         // Ältere Einträge: dort war der Schlüssel zugleich die Adresse.
                         url = obj.optString("url").ifEmpty { if ("://" in url) url else "" },
-                        seriesId = if (obj.has("series")) obj.optInt("series") else null
+                        seriesId = if (obj.has("series")) obj.optInt("series") else null,
+                        upNext = obj.optBoolean("next"),
+                        category = if (obj.has("category")) obj.optString("category") else null
                     )
                 )
             }

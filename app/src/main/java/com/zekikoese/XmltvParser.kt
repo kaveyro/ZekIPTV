@@ -23,7 +23,9 @@ data class XmltvResult(
     /** EPG-Kanal-ID (kleingeschrieben) -> Sendungen, sortiert nach Startzeit. */
     val programmes: Map<String, List<EpgProgramme>>,
     /** Normalisierter Anzeigename -> EPG-Kanal-ID (für Namens-Matching, wenn tvg-id nicht passt). */
-    val nameToId: Map<String, String>
+    val nameToId: Map<String, String>,
+    /** Alle Sendungen der Datei, auch die fremder Sender — 0 heißt: kein brauchbares XMLTV. */
+    val total: Int = 0
 )
 
 /**
@@ -76,6 +78,7 @@ class XmltvParser(
         val nameToId = HashMap<String, String>()
         // Über Anzeigenamen aufgelöste EPG-IDs (zusätzlich zu direkten tvg-id-Treffern).
         val resolvedIds = HashSet<String>()
+        var total = 0
         val parser = newPullParser().apply { setInput(input, null) }
 
         var event = parser.eventType
@@ -102,6 +105,7 @@ class XmltvParser(
                     }
 
                     "programme" -> {
+                        total++
                         val channelId = parser.getAttributeValue(null, "channel")?.lowercase()
                         // Kanal zuerst prüfen: Zeiten nur für relevante Sender parsen
                         // (der Großteil einer großen XMLTV-Datei betrifft fremde Sender).
@@ -136,9 +140,12 @@ class XmltvParser(
 
         programmes.values.forEach { list ->
             list.sortBy(EpgProgramme::startMs)
+            // Manche Quellen führen eine Sendung doppelt auf.
+            val starts = HashSet<Long>()
+            list.retainAll { starts.add(it.startMs) }
             inferStopTimes(list)
         }
-        return XmltvResult(programmes, nameToId)
+        return XmltvResult(programmes, nameToId, total)
     }
 
     /** Hilfsmethode zum Überspringen nicht benötigter Tags samt Inhalt. */

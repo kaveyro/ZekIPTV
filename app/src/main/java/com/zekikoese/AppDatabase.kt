@@ -60,7 +60,12 @@ class AppDatabase private constructor(context: Context, name: String?) :
     /** True, sobald je eine Senderliste gespeichert wurde (auch eine leere). */
     fun hasChannels(): Boolean = meta(KEY_CHANNELS_SAVED) != null
 
-    fun replaceChannels(channels: List<Channel>) {
+    fun channelsSavedAt(): Long? = meta(KEY_CHANNELS_SAVED)?.toLongOrNull()
+
+    /** Adresse der Playlist, aus der die gespeicherten Sender stammen. */
+    fun channelsSource(): String? = meta(KEY_CHANNELS_SOURCE)
+
+    fun replaceChannels(channels: List<Channel>, source: String = "") {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -82,6 +87,7 @@ class AppDatabase private constructor(context: Context, name: String?) :
                 insert.executeInsert()
             }
             putMeta(db, KEY_CHANNELS_SAVED, System.currentTimeMillis().toString())
+            putMeta(db, KEY_CHANNELS_SOURCE, source)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -294,6 +300,17 @@ class AppDatabase private constructor(context: Context, name: String?) :
         return Catalog(categories, items, savedAt)
     }
 
+    /**
+     * Kategorie eines Titels im gespeicherten Katalog ([kind] = "vod" | "series"); leer = ohne
+     * Kategorie, null = Titel unbekannt oder Katalog eines anderen Anbieters.
+     */
+    fun categoryOf(kind: String, host: String, id: Int): String? {
+        if (meta("catalog_${kind}_host") != host) return null
+        return readableDatabase.rawQuery(
+            "SELECT category FROM catalog_item WHERE kind = ? AND id = ? LIMIT 1", arrayOf(kind, id.toString())
+        ).use { c -> if (c.moveToFirst()) c.getStringOrNull(0).orEmpty() else null }
+    }
+
     fun clearEpg() {
         val db = writableDatabase
         db.beginTransaction()
@@ -328,6 +345,7 @@ class AppDatabase private constructor(context: Context, name: String?) :
     companion object {
         private const val VERSION = 2
         private const val KEY_CHANNELS_SAVED = "channels_saved"
+        private const val KEY_CHANNELS_SOURCE = "channels_source"
         private const val KEY_EPG_SAVED = "epg_saved"
 
         @Volatile

@@ -104,6 +104,14 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
     val parentalUnlocked by mainViewModel.parentalUnlocked
     val parentalLocked = parentalPin.isNotEmpty() && !parentalUnlocked
 
+    // Sperre greift wieder (Zeitablauf): Dialoge schließen, die nur entsperrt etwas bewirken.
+    LaunchedEffect(parentalLocked) {
+        val current = dialog
+        if (parentalLocked && (current is SettingsDialog.ManageCategories || current == SettingsDialog.SetPin ||
+                current == SettingsDialog.RemovePin)
+        ) dialog = null
+    }
+
     // Backup per System-Dateidialog; ohne Dateidialog (viele Fire-TV-Geräte) in den App-Ordner.
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -463,7 +471,9 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
         item(key = "settings_30") {
             Hint(
                 "Mit PIN lassen sich ausgeblendete Kategorien nur nach Eingabe wieder einblenden; " +
-                    "ihre Sender erscheinen auch nicht auf Home. Der Backup-Import ist dann ebenfalls gesperrt."
+                    "ihre Sender, Filme und Serien erscheinen auch nicht auf Home. Der Backup-Import ist dann " +
+                    "ebenfalls gesperrt. Nach der Eingabe gilt die Sperre wieder, sobald du die " +
+                    "Einstellungen verlässt."
             )
         }
 
@@ -621,7 +631,7 @@ fun SettingsScreen(mainViewModel: MainViewModel) {
             confirmTwice = false,
             onSubmit = { pin ->
                 if (mainViewModel.unlockParental(pin)) {
-                    mainViewModel.showMessage("Entsperrt bis zum nächsten App-Start.")
+                    mainViewModel.showMessage("Entsperrt, solange du in den Einstellungen bist.")
                     null
                 } else {
                     "Falsche PIN."

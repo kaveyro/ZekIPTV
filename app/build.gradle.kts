@@ -20,8 +20,8 @@ android {
         applicationId = "com.zekikoese"
         minSdk = 24
         targetSdk = 37
-        versionCode = 16
-        versionName = "1.11.0"
+        versionCode = 17
+        versionName = "1.12.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -63,6 +63,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    // JVM-Tests: android.util.Log & Co. liefern Standardwerte statt einer Ausnahme.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true // VERSION_NAME für die Update-Prüfung
